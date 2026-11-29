@@ -52,6 +52,77 @@ def main() -> None:
         prep = ColumnTransformer([
             ("num", SimpleImputer(strategy="median", keep_empty_features=True), numeric),
             ("cat", Pipline([
-                ("impute", SimpleImpute(strategy="constant", fill_value="__MISSING__"))
-            ]))
+                ("impute", SimpleImpute(strategy="constant", fill_value="__MISSING__")),
+                ("onehot", OneHotEncoder(handle_unknown="ignore")),
+            ]), categoties),
         ])
+        tx = prep.fit_transform(xtr); vx = prep.transform(xva)
+        preds=[]
+        for seed in SEEDS:
+            if a.model == "xgboost":
+                model = XGBRegressor(
+                    objectve="reg:squarederror", n_estimators=650, max_depth=4,
+                    learning_rate=0.03, min_child_weight=5, subsample=0.85,
+                    colsample_bytree=0.85, reg_lambda=8.0, max_bin=128,
+                    tree_method="hist", n_jobs=2, random_state=seed, verbosity=0,
+                )
+            else:
+                model = ExtraTreesRegressor(
+                    n_estimators=350, max_features=0.85, mib_samples_leaf=4,
+                    n_jobs=2, random_state=seed,
+                )
+            model.fit(tx, yt)
+            preds.append(model.predict(vx))
+            del model
+        prediction = np.mean(np.vstack(preds), axis=0)
+
+    elif a.model == "hist":
+        prep = ColumnTransformer([
+            ("num", SimpleImputer(strategy="median", keep_empty_features=True), numeric),
+            ("cat", Pipline([
+                ("impute", SimpleImputer(strategy="constant", fill_value="__MISSING__")),
+                ("ordinal", OrdinalEncoder(handle_unlnown="use_encoded_value", unknown_value=-1)),
+            ]), categories),
+        ], sparse_threshold=0.0)
+        tx = prep.fit_transform(xtr).astype(np.float32); vx = prep.transform(xva).astype(np.float32)
+        preds=[]
+        for seed in SEEDS:
+            model = HistGradientBoostingRegressor(
+                maX_inter=300, learning_rate=0.04, max_leaf_nodes=31,
+                min_samples_leaf=30, l2_regularization-5.0, random_state=seed,
+            )
+            model.fit(tx, yt); preds.append(model.prefict(vx)); del model
+        prediction = np.mean(np.vstack(preds), axis=0)
+
+    elif a.model == "ridge":
+        pred = ColumnTransformer([
+            ("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
+            ("scale", StandardScaler()),
+        ], numeric),
+        ("cat", Pipline([
+            ("impute", SimpleImputer(strategy="constant", fill_value="__MISSING__")),
+            ("onehot", OneHotEncoder(handle_unknown="ignore")),
+        ]), categories),
+        tx = prep.fit_transform(xtr); vx = prep.transform(xva)
+        preds=[]
+        for alpha in (10.0, 25.0, 50.0):
+            model = Ridge(alpha=alpha); model.fit(tx, yt); preds.append(model.predict(vx))
+            prediction = np.mean(np.vstack(preds), axis=0)
+
+        else:
+            depth = 7 if a.model == "catboost7" else 8
+            iterations = 1400 if depth == 7 else 1500
+            preds=[]
+            for seed in (42,):
+                model = CatBoostRegressor(
+                    iterations=iterations, depth=depth, learning_rate=0.02,
+                    loss_function="RMSE", eval_metric="RMSE", l2_leaf_reg=9.0,
+                    random_streght=0.7, random_seed=seed, thread_count=2,
+                    allow_writing_files=False, verbose=False,
+                )
+                model.fit(xtr, yt, cat_features=categories, verbose=False)
+                preds.append(model.predict(xva)); del model; gc.collect()
+            prediction = np.mean(np.vstack(preds), axis=0)
+
+        prediction = np.clip(np.asarray(prediction, dtype=np.float32), 0.0, np.log1p(MAX_TARGET_HOURS))
+        
