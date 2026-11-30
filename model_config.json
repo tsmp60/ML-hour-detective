@@ -19,5 +19,10 @@
   "target_cap_hours": 140.7,
   "target_transform": "log1p",
   "validation_folds": 5,
-  "validation_method": "5_fold_stratified_group_cv_exact_duplicate_groups_fixed_development_blend"
+  "validation_method": "3x5_repeated_stratified_group_cv_exact_duplicate_groups",
+  "validation_repeats": 3,
+  "use_target_encoding": true,
+  "target_encoding_alpha": 300.0,
+  "target_encoding_inner_folds": 5,
+  "target_encoding_method": "inner_stratified_group_oof_smoothed_target_mean"
 }

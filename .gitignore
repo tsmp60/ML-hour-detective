@@ -10,6 +10,8 @@ __pycache__/
 # Local training reports / model artifacts.
 *.cbm
 *.joblib
+*.npz
+*.npy
 catboost_info/
 validation_results.json
 
@@ -17,3 +19,9 @@ validation_results.json
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local experiment outputs.
+experiments/output/
+target_encoding_validation.json
+target_encoding_oof_predictions.csv
+TARGET_ENCODING_EXPERIMENT.md

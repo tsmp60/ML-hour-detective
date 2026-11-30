@@ -1,139 +1,86 @@
-# ML — Haggle Hour Detective
+# ML — Hour Detective
 
-A CPU-friendly tabular regression project that predicts reviewer-approved project
-hours from the official Hour Detective training data.
+A CPU-only Haggle submission for predicting `hours_spent` from the supplied
+`train.csv`. It uses only the competition data and does not access the internet.
 
-## Quick start
+## Submission
 
-Run these commands from this folder in VS Code:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
-python -m pip install -r requirements.txt
-python train.py
-```
-
-The normal training display is designed to be easy to read in a project update.
-It prints a short validation summary, not feature names, project IDs, or
-row-level predictions. For technical details, run:
-
-```bash
-python train.py --details
-```
-
-Training writes or updates:
-
-- `model_config.json` — settings used by the submission predictor.
-- `validation_results.json` — metrics and fold summaries.
-- `VALIDATION_REPORT.md` — readable validation report.
-- `feature_importance.csv` and `oof_predictions.csv` — local diagnostics.
-
-## Model design
-
-The target is trained as `log1p(hours_spent)`. Squared error in that space is
-the RMSLE objective used by the competition for non-negative target values.
-
-The predictor uses two gradient-boosted tree families:
-
-- CatBoost learns non-linear relationships and handles categorical metadata.
-- LightGBM is the main model. Three deterministic seed runs are averaged.
-- A small 0.25 CatBoost / 0.75 LightGBM blend combines their predictions.
-
-Two ordered author fields have both their original category and an additional
-numeric ordered representation: prior approved projects and account-age band.
-This lets the trees use their natural ordering without discarding the original
-category information.
-
-## Validation
-
-`python train.py` runs five-fold `StratifiedGroupKFold` validation. Exact duplicate
-feature rows are kept in the same fold. The validation run uses the same model
-families, iteration counts, LightGBM seeds, and fixed blend weight as `predict.py`.
-No scored fold is used for early stopping. The blend weight was selected during
-model development on this training set, so the blended OOF score is a development
-diagnostic rather than an untouched estimate.
-
-The default validation output reports RMSLE, for which lower is better. It is a
-local estimate, not a Haggle leaderboard score. The hidden projects may have a
-different distribution.
-
-After training, run the end-to-end runner check:
-
-```bash
-python test_submission.py
-```
-
-This creates a separate group-aware holdout, copies the selected model settings,
-executes the actual `predict.py` entry point, and checks the output schema, IDs,
-prediction range, runtime and local holdout RMSLE. It does not replace or modify
-your original `train.csv` or rerun the five-fold validation.
-
-## Project structure
-
-```text
-ML hour detective/
-├── train.csv                 # Official training data; never publish it
-├── config.py                 # Shared paths and model settings
-├── data_utils.py             # Input validation
-├── features.py               # Feature creation and train/test alignment
-├── models.py                 # CatBoost and LightGBM factories
-├── train.py                  # Five-fold grouped validation
-├── predict.py                # Haggle's required prediction entry point
-├── test_submission.py        # End-to-end local runner check
-├── model_config.json         # Selected model settings
-├── validation_results.json   # Recorded validation and smoke-test evidence
-├── VALIDATION_REPORT.md      # Readable validation report
-├── AUDIT_REPORT.md           # Code audit and remaining risks
-├── requirements.txt
-├── README.md
-└── .gitignore
-```
-
-## Haggle runner contract
-
-Haggle puts `train.csv` and `test.csv` beside `predict.py`, then runs:
+Put Haggle's `train.csv` and `test.csv` beside these files, then Haggle runs:
 
 ```bash
 python predict.py
 ```
 
-The run has no internet access, is CPU-only, and must finish within 10 minutes.
-`test.csv` contains the same feature columns as `train.csv`, except for the
-three label columns: `hours_spent`, `log_hours`, and `hours_bucket`. The script
-writes `predictions.csv` with exactly these columns and one row per test row,
-in the same order:
+The script writes `predictions.csv` with exactly `project_id,hours_spent`, in
+the same row order as `test.csv`. It trains at prediction time, uses at most two
+CPU threads, has per-model error handling, a deterministic fallback and a
+540-second internal safety guard (60 seconds below the 10-minute competition
+limit).
 
-```csv
-project_id,hours_spent
-3f9a1c0b2e,12.5
+## Deployed model
+
+- **CatBoost:** 1,177 iterations, depth 6; original 188-feature matrix.
+- **LightGBM:** three seeds (42, 2027, 2028), 500 trees each; original engineered
+  features plus 11 smoothed target-mean features.
+- **Blend:** 75% LightGBM + 25% CatBoost, in `log1p(hours_spent)` space.
+- **Target encoding:** alpha 300; 5-fold `StratifiedGroupKFold` inner OOF
+  encodings for training rows. Exact duplicate feature groups are kept together.
+  Test encodings are mapped from the complete training partition. This encoder
+  is applied to LightGBM only; CatBoost retains its native categorical inputs.
+- Predictions are clipped to the official 140.7-hour cap.
+
+The target-encoding features were inspired by public tabular-regression
+research, but the implementation is original and uses only the supplied
+competition data. See `GITHUB_INSPIRATION.md` and `TARGET_ENCODING_SCREEN.md`.
+
+## Evidence and limitations
+
+Your last completed baseline run (before target encoding) reported pooled OOF
+RMSLE 0.65398 and fold mean ± sample SD 0.65713 ± 0.01912 over 3 × 5 grouped
+folds. On a separate, one-LightGBM-seed screen, alpha-300 target encoding
+changed the paired results from 0.658669 ± 0.019305 to 0.658343 ± 0.017979;
+pooled OOF RMSLE changed from 0.653664 to 0.653259, winning 10/15 folds.
+
+That is a small, promising screening gain—not proof that the full three-seed
+LightGBM/CatBoost production blend will improve by the same amount. The final
+submission includes the technique as a conservative experiment, while
+`train.py` now validates the exact deployed design on 3 × 5 duplicate-grouped
+folds. Run that validation locally before shipping if you have time. Do not
+claim a final production CV score until that run completes.
+
+The updated target-encoded predictor passed the local submission harness in
+this build environment: all checks passed, runtime was 17.3 seconds, and the
+diagnostic group-aware holdout RMSLE was 0.6610. This holdout is not the Haggle
+score, and runtime can differ on Haggle hardware. Re-run `python test_submission.py`
+on your machine before shipping.
+
+## Local validation commands
+
+```bash
+python train.py --details
+python test_submission.py
 ```
 
-The predictor resolves files relative to its own location, preserves IDs as
-strings, validates the input schema, clips outputs to the official 140.7-hour
-cap, and writes the prediction file atomically.
+`train.py` is development-time cross-validation and can take more than 10
+minutes. It is not run by Haggle. Haggle's 10-minute limit applies to each
+`python predict.py` evaluation run.
 
-Haggle creates the playable page for a scored ship; you do not need to build a
-separate website. A ship still needs the public GitHub repository, README,
-description, screenshot, Hackatime project, and Lapse backup required by the
-current guide.
+## Important files
 
-## Rules and data integrity
+- `predict.py` — Haggle entry point.
+- `train.py`, `cv_worker.py` — repeated, duplicate-grouped validation using the
+  same target-encoding approach as the submitted predictor.
+- `target_encoding.py` — fold-safe smoothed target encoder.
+- `features.py` — leakage-safe feature engineering and train/test schemas.
+- `models.py` — deterministic LightGBM/CatBoost factories.
+- `config.py`, `model_config.json` — shared labels, runtime and model settings.
+- `test_submission.py` — end-to-end local test of `predict.py`.
+- `AUDIT_REPORT.md`, `VALIDATION_REPORT.md` — design and measured evidence.
 
-- Use only Haggle's supplied `train.csv`. Do not use additional datasets,
-  scraping, project-owner lookups, or other participants' code or predictions.
-- Never commit `train.csv`, `test.csv`, or generated CSVs. `.gitignore` excludes
-  `*.csv`.
-- `project_id`, `hours_spent`, `log_hours`, and `hours_bucket` are never model
-  inputs. The last two are derived from the target and would leak label data.
-- No saved model binaries are required. `predict.py` trains from the supplied
-  training file on each run.
+## Rules and hygiene
 
-## Research references
-
-- [Haggle Hour Detective data dictionary](https://haggle.hackclub.com/competitions/hour-detective/data/)
-- [Haggle first-ship guide and runner contract](https://haggle.hackclub.com/guides/first-ship/)
-- [Haggle competition rules](https://haggle.hackclub.com/competitions/hour-detective/rules/)
-- [CatBoost: unbiased boosting with categorical features, NeurIPS 2018](https://papers.neurips.cc/paper/7898-catboost-unbiased-boosting-with-categorical-features)
-- [LightGBM, NeurIPS 2017](https://papers.neurips.cc/paper/2017/hash/6449f44a102fde848669bdd9eb6b76fa-Abstract.html)
-- [scikit-learn grouped cross-validation](https://scikit-learn.org/stable/modules/cross_validation.html)
+- Use only the supplied `train.csv`; no scraping, external datasets or lookups.
+- Never commit `train.csv`, `test.csv`, `predictions.csv`, OOF files or other CSVs.
+- `project_id`, `hours_spent` and target-derived columns are not model inputs.
+- The script trains only from the provided files; no pretrained model files are
+  needed.

@@ -1,19 +1,19 @@
-"""Train and validate the ML Hour Detective ensemble.
-
-The normal console output is deliberately clean for project-progress screenshots.
-Use ``python train.py --details`` for fold-level diagnostics.
-"""
+"""Train and validate the baseline using one isolated worker per CV fold."""
 from __future__ import annotations
 
 import argparse
-import gc
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
-from sklearn.model_selection import StratifiedGroupKFold
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "2")
 
 from config import (
     CV_FOLDS,
@@ -28,56 +28,105 @@ from config import (
     DEFAULT_LIGHTGBM_REG_LAMBDA,
     DEFAULT_LIGHTGBM_REG_ALPHA,
     DEFAULT_LIGHTGBM_MAX_BIN,
+    DEFAULT_TARGET_ENCODING_ALPHA,
+    DEFAULT_TARGET_ENCODING_INNER_FOLDS,
+    DEFAULT_USE_TARGET_ENCODING,
     ID_COLUMN,
     MAX_TARGET_HOURS,
     RANDOM_SEED,
     ROOT,
 )
-from data_utils import load_training_data
-from features import make_features, to_lightgbm_categories
-from models import build_catboost, build_lightgbm, log_prediction_to_hours, rmsle_from_log
 
 
-def _make_groups(features: pd.DataFrame) -> np.ndarray:
-    """Keep projects with identical model inputs in the same validation fold."""
-    return pd.util.hash_pandas_object(features, index=False).to_numpy(dtype="uint64")
+def _split_seed(repeat_index: int) -> int:
+    return RANDOM_SEED + repeat_index * 1009
+
+
+def _run_fold(repeat_index: int, fold: int, output_path: Path) -> None:
+    env = os.environ.copy()
+    env.update(
+        {
+            "OMP_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+            "NUMEXPR_NUM_THREADS": "2",
+        }
+    )
+    command = [
+        sys.executable,
+        str(ROOT / "cv_worker.py"),
+        "--fold", str(fold),
+        "--repeat", str(repeat_index),
+        "--seed", str(_split_seed(repeat_index)),
+        "--model-seed", str(RANDOM_SEED),
+        "--output", str(output_path),
+    ]
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Fold worker failed (repeat {repeat_index + 1}, fold {fold}).\n"
+            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
+    if result.stdout:
+        print(result.stdout.rstrip(), flush=True)
+
+
+def _rmsle_from_log(np, actual_log, predicted_log: object) -> float:
+    actual = np.asarray(actual_log, dtype=float)
+    predicted = np.asarray(predicted_log, dtype=float)
+    predicted = np.clip(predicted, 0.0, np.log1p(MAX_TARGET_HOURS))
+    return float(np.sqrt(np.mean(np.square(actual - predicted))))
+
+
+def _log_prediction_to_hours(np, predicted_log: object):
+    values = np.clip(np.asarray(predicted_log, dtype=float), 0.0, np.log1p(MAX_TARGET_HOURS))
+    return np.clip(np.expm1(values), 0.0, MAX_TARGET_HOURS)
 
 
 def _write_validation_report(results: dict, path: Path) -> None:
     fold_lines = "\n".join(
-        f"- Fold {fold['fold']}: CatBoost {fold['catboost_rmsle']:.5f}; "
-        f"three-seed LightGBM {fold['lightgbm_rmsle']:.5f}"
+        f"- Repeat {fold['repeat']}, fold {fold['fold']}: "
+        f"CatBoost {fold['catboost_rmsle']:.5f}; "
+        f"three-seed LightGBM {fold['lightgbm_rmsle']:.5f}; "
+        f"blend {fold['ensemble_rmsle']:.5f}"
         for fold in results["folds"]
     )
     report = f"""# ML — Hour Detective validation report
 
 ## Validation results
 
-- **OOF blended RMSLE (development diagnostic):** {results['ensemble_rmsle']:.5f}
-- **LightGBM ensemble RMSLE:** {results['lightgbm_rmsle']:.5f}
-- **CatBoost RMSLE:** {results['catboost_rmsle']:.5f}
+- **Blended OOF RMSLE:** {results['ensemble_rmsle']:.5f}
+- **Blended fold mean ± sample SD:** {results['fold_mean']:.5f} ± {results['fold_sd']:.5f}
+- **LightGBM OOF RMSLE:** {results['lightgbm_rmsle']:.5f}
+- **CatBoost OOF RMSLE:** {results['catboost_rmsle']:.5f}
 - **Median baseline RMSLE:** {results['baseline_rmsle']:.5f}
 - **Deployed blend weight:** CatBoost {results['catboost_weight']:.3f}; LightGBM {results['lightgbm_weight']:.3f}
+- **Validation repetitions:** {results['repeats']} × {CV_FOLDS}-fold grouped CV
 
 Lower RMSLE is better. These are local cross-validation results, not a Haggle
-leaderboard score or a guarantee about the hidden 500 projects. The 0.25/0.75 blend weight was selected during model development using the
-supplied training data. Therefore the blended OOF score is a model-selection
-diagnostic, not a fully independent estimate. The individual model OOF scores
-are shown separately, and Haggle's hidden evaluation remains the final test.
+leaderboard score or a guarantee about the hidden projects. Repeated fold scores
+are paired because all models use the same splits within each repetition.
 
 ## Validation design
 
-- {CV_FOLDS}-fold `StratifiedGroupKFold` on the supplied training projects.
-- Exact duplicate model-input rows remain together in a fold.
-- Fixed model iteration counts; no scored fold is used for early stopping.
-- The same three LightGBM seeds used by `predict.py` are averaged in every fold.
-- The CatBoost validation seed matches the final predictor seed.
-- A fixed 0.25 CatBoost / 0.75 LightGBM blend is used in both validation and
-  the final predictor. This weight was selected during development on this
-  training set, so the blended OOF score is a development diagnostic.
+- `StratifiedGroupKFold` with deterministic, different split seeds per repetition.
+- Exact duplicate model-input rows remain together in each validation split.
+- Fixed iteration counts; no scored fold is used for early stopping.
+- The same three LightGBM seeds are averaged in every fold.
+- CatBoost and LightGBM receive the same training and validation rows.
+- The fixed 0.25 CatBoost / 0.75 LightGBM blend is used in both validation and
+  `predict.py`. LightGBM also receives 11 inner-fold, group-safe smoothed
+  target-mean features; CatBoost retains the original feature matrix.
 - The target is `log1p(hours_spent)`, which matches RMSLE for non-negative values.
-- `project_id`, `hours_spent`, `log_hours`, and `hours_bucket` are excluded from
-  model features. The last two are label-derived columns in the training CSV.
+- Identifier and target-derived columns are excluded from model inputs.
 
 ### Fold-level scores
 
@@ -87,9 +136,7 @@ are shown separately, and Haggle's hidden evaluation remains the final test.
 
 - CatBoost handles categorical project metadata and non-linear interactions.
 - LightGBM is the main model; three deterministic runs are averaged.
-- Ordered numeric views are added for the author-history and account-age bands,
-  while the original categories are retained.
-- A fixed 0.25 CatBoost / 0.75 LightGBM blend combines the two model families.
+- Engineered numeric ratios and author-history ordinal features remain enabled.
 - Predictions are clipped to the documented 140.7-hour target cap.
 - `predict.py` retrains from the supplied `train.csv` and does not need internet
   access or pre-trained model binaries.
@@ -97,11 +144,9 @@ are shown separately, and Haggle's hidden evaluation remains the final test.
 ## Limitations
 
 The training set contains 4,500 rows and has a strongly right-skewed target.
-The validation folds are random grouped splits, while the hidden 500-project
-set may differ in distribution. Hyperparameter choices were explored using the
-supplied training data, so this is a development estimate rather than an
-untouched benchmark. Only Haggle's hidden score establishes competition
-performance.
+Grouped validation reduces duplicate leakage but cannot guarantee that the
+hidden projects have the same distribution. The live leaderboard is a small,
+noisy sample and must not be used as the model-selection objective.
 
 No external datasets, scraping, owner lookups, competitor code, or competitor
 predictions are used.
@@ -109,165 +154,103 @@ predictions are used.
     path.write_text(report, encoding="utf-8")
 
 
-def _print_summary(results: dict, seconds: float) -> None:
-    minutes, remaining = divmod(int(seconds), 60)
-    print()
-    print("╭──────────────────────────────────────────────╮")
-    print("│             ML · HOUR DETECTIVE               │")
-    print("│           VALIDATION COMPLETE                │")
-    print("╰──────────────────────────────────────────────╯")
-    print("  Data preparation               COMPLETE")
-    print("  Model training                 COMPLETE")
-    print(f"  {CV_FOLDS}-fold validation             COMPLETE")
-    print()
-    print("  LOCAL VALIDATION")
-    print("  ────────────────────────────────────────────")
-    print(f"  OOF blended RMSLE               {results['ensemble_rmsle']:.4f}")
-    print(f"  Reference baseline             {results['baseline_rmsle']:.4f}")
-    print("  Lower is better.")
-    print()
-    print(f"  Projects evaluated             {results['rows']:,}")
-    print(f"  Training time                  {minutes:02d}:{remaining:02d}")
-    print("  Haggle prediction script        READY")
-    print()
-    print("  Local validation is not a leaderboard result.")
-    print("  Detailed diagnostics are saved locally.")
-    print("  Next step: python test_submission.py")
-    print()
-
-
-def _print_details(results: dict) -> None:
-    print("Detailed diagnostics")
-    print(f"  Features: {results['features']}")
-    print(f"  Categorical features: {results['categorical_features']}")
-    print(f"  CatBoost RMSLE: {results['catboost_rmsle']:.5f}")
-    print(f"  LightGBM ensemble RMSLE: {results['lightgbm_rmsle']:.5f}")
-    print(f"  OOF blended RMSLE (development): {results['ensemble_rmsle']:.5f}")
-    print("  Blend weight was fixed at 0.25 / 0.75 during development.")
-    print(f"  Final blend: CatBoost={results['catboost_weight']:.3f}, "
-          f"LightGBM={results['lightgbm_weight']:.3f}")
-    print(f"  Iterations: CatBoost={results['catboost_iterations']}, "
-          f"LightGBM={results['lightgbm_iterations']}")
-    print(f"  LightGBM seeds: {results['lightgbm_seeds']}")
-    for fold in results["folds"]:
-        print(
-            f"  Fold {fold['fold']}: rows={fold['rows']}, "
-            f"CatBoost={fold['catboost_rmsle']:.5f}, "
-            f"LightGBM={fold['lightgbm_rmsle']:.5f}"
-        )
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train the ML Hour Detective model.")
-    parser.add_argument("--details", action="store_true", help="show technical validation diagnostics")
+    parser = argparse.ArgumentParser(description="Train the ML Hour Detective baseline.")
+    parser.add_argument("--details", action="store_true", help="show fold-level diagnostics")
+    parser.add_argument("--repeats", type=int, default=3, help="number of 5-fold grouped CV repetitions")
     args = parser.parse_args()
+    if not 1 <= args.repeats <= 3:
+        raise ValueError("--repeats must be between 1 and 3")
+
     started = time.perf_counter()
-
-    train_frame, target_hours = load_training_data(ROOT / "train.csv")
-    if (target_hours > MAX_TARGET_HOURS).any():
-        raise ValueError(f"Training target exceeds the official {MAX_TARGET_HOURS}-hour cap.")
-
-    target_log = np.log1p(target_hours)
-    features, categorical_columns = make_features(train_frame)
-    strata = pd.qcut(
-        pd.Series(target_log).rank(method="first"),
-        q=8,
-        labels=False,
-        duplicates="drop",
-    ).to_numpy()
-    groups = _make_groups(features)
-    splitter = StratifiedGroupKFold(
-        n_splits=CV_FOLDS,
-        shuffle=True,
-        random_state=RANDOM_SEED,
-    )
-
-    oof_cat = np.full(len(train_frame), np.nan, dtype=float)
-    oof_lgb = np.full(len(train_frame), np.nan, dtype=float)
-    baseline_log = np.full(len(train_frame), np.nan, dtype=float)
-    cat_importances: list[np.ndarray] = []
-    lgb_importances: list[np.ndarray] = []
-    fold_summaries: list[dict] = []
-
+    worker_outputs: list[tuple[int, int, Path]] = []
     print("ML training started", flush=True)
-    print(f"  Preparing {CV_FOLDS} validation passes...", flush=True)
+    print(f"  Running {args.repeats} × {CV_FOLDS} isolated fold workers...", flush=True)
 
-    for fold, (train_idx, valid_idx) in enumerate(
-        splitter.split(features, strata, groups=groups), start=1
-    ):
-        print(f"  Validation pass {fold}/{CV_FOLDS}...", flush=True)
-        x_train = features.iloc[train_idx]
-        x_valid = features.iloc[valid_idx]
-        y_train = target_log[train_idx]
-        y_valid = target_log[valid_idx]
-        baseline_log[valid_idx] = np.log1p(np.median(target_hours[train_idx]))
+    # Keep the orchestrator light: scientific/boosting libraries are imported
+    # only after every worker has exited.
+    with tempfile.TemporaryDirectory(prefix="hour_detective_cv_") as temp:
+        temp_dir = Path(temp)
+        for repeat_index in range(args.repeats):
+            for fold in range(1, CV_FOLDS + 1):
+                out = temp_dir / f"repeat_{repeat_index + 1}_fold_{fold}.npz"
+                print(f"  Repeat {repeat_index + 1}/{args.repeats}, fold {fold}/{CV_FOLDS}...", flush=True)
+                _run_fold(repeat_index, fold, out)
+                worker_outputs.append((repeat_index, fold, out))
 
-        # Same seed and fixed iterations as the final single CatBoost fit.
-        cat_model = build_catboost(DEFAULT_CATBOOST_ITERATIONS, RANDOM_SEED)
-        cat_model.fit(x_train, y_train, cat_features=categorical_columns, verbose=False)
-        cat_prediction = np.clip(
-            cat_model.predict(x_valid), 0.0, np.log1p(MAX_TARGET_HOURS)
-        )
-        oof_cat[valid_idx] = cat_prediction
-        cat_importances.append(cat_model.get_feature_importance().astype(float))
-        del cat_model
-        gc.collect()
+        import numpy as np
+        import pandas as pd
+        from data_utils import load_training_data
+        from features import make_features
 
-        # Match predict.py exactly: average the same configured LightGBM seeds.
-        lgb_train, lgb_valid = to_lightgbm_categories(
-            x_train, x_valid, categorical_columns
-        )
-        lgb_seed_predictions = []
-        for seed in DEFAULT_LIGHTGBM_SEEDS:
-            lgb_model = build_lightgbm(
-                DEFAULT_LIGHTGBM_ITERATIONS,
-                seed,
-                num_leaves=DEFAULT_LIGHTGBM_NUM_LEAVES,
-                min_child_samples=DEFAULT_LIGHTGBM_MIN_CHILD_SAMPLES,
-                learning_rate=DEFAULT_LIGHTGBM_LEARNING_RATE,
-                reg_lambda=DEFAULT_LIGHTGBM_REG_LAMBDA,
-                reg_alpha=DEFAULT_LIGHTGBM_REG_ALPHA,
-                max_bin=DEFAULT_LIGHTGBM_MAX_BIN,
+        train_frame, target_hours = load_training_data(ROOT / "train.csv")
+        if (target_hours > MAX_TARGET_HOURS).any():
+            raise ValueError(f"Training target exceeds the official {MAX_TARGET_HOURS}-hour cap.")
+        target_log = np.log1p(target_hours)
+        features, _ = make_features(train_frame)
+        cat_sum = np.zeros(len(train_frame), dtype=float)
+        lgb_sum = np.zeros(len(train_frame), dtype=float)
+        pred_count = np.zeros(len(train_frame), dtype=np.int16)
+        cat_importances: list[np.ndarray] = []
+        lgb_importances: list[np.ndarray] = []
+        folds: list[dict] = []
+
+        for repeat_index, fold, out in worker_outputs:
+            with np.load(out, allow_pickle=False) as data:
+                valid_idx = data["valid_idx"].astype(int)
+                y_valid = data["y_valid"].astype(float)
+                cat_pred = data["cat_pred"].astype(float)
+                lgb_pred = data["lgb_pred"].astype(float)
+                cat_importances.append(data["cat_importance"].astype(float))
+                lgb_importances.append(data["lgb_importance"].astype(float))
+                cat_feature_names = data["cat_feature_names"].astype(str)
+                lgb_feature_names = data["lgb_feature_names"].astype(str)
+            if not np.allclose(y_valid, target_log[valid_idx], atol=1e-6):
+                raise RuntimeError("Worker validation targets do not match the parent dataset.")
+            cat_sum[valid_idx] += cat_pred
+            lgb_sum[valid_idx] += lgb_pred
+            pred_count[valid_idx] += 1
+            ensemble_pred = DEFAULT_CATBOOST_WEIGHT * cat_pred + DEFAULT_LIGHTGBM_WEIGHT * lgb_pred
+            folds.append(
+                {
+                    "repeat": repeat_index + 1,
+                    "fold": fold,
+                    "rows": int(len(valid_idx)),
+                    "catboost_rmsle": _rmsle_from_log(np, y_valid, cat_pred),
+                    "lightgbm_rmsle": _rmsle_from_log(np, y_valid, lgb_pred),
+                    "ensemble_rmsle": _rmsle_from_log(np, y_valid, ensemble_pred),
+                }
             )
-            lgb_model.fit(lgb_train, y_train, categorical_feature=categorical_columns)
-            lgb_seed_predictions.append(
-                np.clip(lgb_model.predict(lgb_valid), 0.0, np.log1p(MAX_TARGET_HOURS))
-            )
-            lgb_importances.append(lgb_model.feature_importances_.astype(float))
-            del lgb_model
-        lgb_prediction = np.mean(np.vstack(lgb_seed_predictions), axis=0)
-        oof_lgb[valid_idx] = lgb_prediction
-        del lgb_train, lgb_valid, lgb_seed_predictions
-        gc.collect()
 
-        fold_summaries.append(
-            {
-                "fold": fold,
-                "rows": int(len(valid_idx)),
-                "catboost_rmsle": rmsle_from_log(y_valid, cat_prediction),
-                "lightgbm_rmsle": rmsle_from_log(y_valid, lgb_prediction),
-            }
-        )
-        print(f"  Validation pass {fold}/{CV_FOLDS} complete.", flush=True)
-
-    if not (
-        np.isfinite(oof_cat).all()
-        and np.isfinite(oof_lgb).all()
-        and np.isfinite(baseline_log).all()
-    ):
-        raise RuntimeError("Validation did not produce one prediction per project.")
-
-    cat_score = rmsle_from_log(target_log, oof_cat)
-    lgb_score = rmsle_from_log(target_log, oof_lgb)
-    baseline_score = rmsle_from_log(target_log, baseline_log)
-    # The 25/75 blend is fixed from the development experiments. Keeping it
-    # fixed avoids presenting a fold-adaptive meta-weight score as unbiased CV.
-    final_cat_weight = float(DEFAULT_CATBOOST_WEIGHT)
-    final_lgb_weight = float(DEFAULT_LIGHTGBM_WEIGHT)
-    if not np.isclose(final_cat_weight + final_lgb_weight, 1.0, atol=1e-8):
-        raise RuntimeError("Configured ensemble weights must sum to 1.")
-    blended_oof = final_cat_weight * oof_cat + final_lgb_weight * oof_lgb
-    ensemble_score = rmsle_from_log(target_log, blended_oof)
+    if not np.all(pred_count == args.repeats):
+        raise RuntimeError("Every row must receive exactly one OOF prediction per repeat.")
+    oof_cat = cat_sum / pred_count
+    oof_lgb = lgb_sum / pred_count
+    blended_oof = DEFAULT_CATBOOST_WEIGHT * oof_cat + DEFAULT_LIGHTGBM_WEIGHT * oof_lgb
+    global_median = np.log1p(np.median(target_hours))
+    baseline_score = float(np.sqrt(np.mean(np.square(target_log - global_median))))
+    fold_scores = np.asarray([f["ensemble_rmsle"] for f in folds], dtype=float)
+    results = {
+        "rows": int(len(train_frame)),
+        "features": int(len(features.columns)),
+        "lightgbm_features": int(len(lgb_feature_names)),
+        "target_encoding_enabled": bool(DEFAULT_USE_TARGET_ENCODING),
+        "target_encoding_alpha": float(DEFAULT_TARGET_ENCODING_ALPHA),
+        "categorical_features": 7,
+        "repeats": int(args.repeats),
+        "baseline_rmsle": baseline_score,
+        "catboost_rmsle": _rmsle_from_log(np, target_log, oof_cat),
+        "lightgbm_rmsle": _rmsle_from_log(np, target_log, oof_lgb),
+        "ensemble_rmsle": _rmsle_from_log(np, target_log, blended_oof),
+        "fold_mean": float(np.mean(fold_scores)),
+        "fold_sd": float(np.std(fold_scores, ddof=1)) if len(fold_scores) > 1 else 0.0,
+        "catboost_weight": float(DEFAULT_CATBOOST_WEIGHT),
+        "lightgbm_weight": float(DEFAULT_LIGHTGBM_WEIGHT),
+        "catboost_iterations": int(DEFAULT_CATBOOST_ITERATIONS),
+        "lightgbm_iterations": int(DEFAULT_LIGHTGBM_ITERATIONS),
+        "lightgbm_seeds": [int(seed) for seed in DEFAULT_LIGHTGBM_SEEDS],
+        "folds": folds,
+    }
 
     model_config = {
         "catboost_iterations": int(DEFAULT_CATBOOST_ITERATIONS),
@@ -278,70 +261,81 @@ def main() -> None:
         "lightgbm_reg_lambda": float(DEFAULT_LIGHTGBM_REG_LAMBDA),
         "lightgbm_reg_alpha": float(DEFAULT_LIGHTGBM_REG_ALPHA),
         "lightgbm_max_bin": int(DEFAULT_LIGHTGBM_MAX_BIN),
-        "catboost_weight": final_cat_weight,
-        "lightgbm_weight": final_lgb_weight,
+        "catboost_weight": float(DEFAULT_CATBOOST_WEIGHT),
+        "lightgbm_weight": float(DEFAULT_LIGHTGBM_WEIGHT),
         "lightgbm_seeds": [int(seed) for seed in DEFAULT_LIGHTGBM_SEEDS],
         "catboost_seed": int(RANDOM_SEED),
         "random_seed": int(RANDOM_SEED),
         "target_cap_hours": float(MAX_TARGET_HOURS),
         "target_transform": "log1p",
         "validation_folds": int(CV_FOLDS),
-        "validation_method": f"{CV_FOLDS}_fold_stratified_group_cv_exact_duplicate_groups_fixed_development_blend",
+        "validation_repeats": int(args.repeats),
+        "validation_method": "repeated_stratified_group_cv_exact_duplicate_groups",
+        "use_target_encoding": bool(DEFAULT_USE_TARGET_ENCODING),
+        "target_encoding_alpha": float(DEFAULT_TARGET_ENCODING_ALPHA),
+        "target_encoding_inner_folds": int(DEFAULT_TARGET_ENCODING_INNER_FOLDS),
     }
-    results = {
-        "rows": int(len(train_frame)),
-        "features": int(features.shape[1]),
-        "categorical_features": int(len(categorical_columns)),
-        "baseline_rmsle": float(baseline_score),
-        "catboost_rmsle": float(cat_score),
-        "lightgbm_rmsle": float(lgb_score),
-        "ensemble_rmsle": float(ensemble_score),
-        "catboost_weight": float(final_cat_weight),
-        "lightgbm_weight": float(final_lgb_weight),
-        "catboost_iterations": int(DEFAULT_CATBOOST_ITERATIONS),
-        "lightgbm_iterations": int(DEFAULT_LIGHTGBM_ITERATIONS),
-        "lightgbm_seeds": [int(seed) for seed in DEFAULT_LIGHTGBM_SEEDS],
-        "folds": fold_summaries,
-    }
+    (ROOT / "model_config.json").write_text(json.dumps(model_config, indent=2) + "\n", encoding="utf-8")
+    (ROOT / "validation_results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
-    (ROOT / "model_config.json").write_text(
-        json.dumps(model_config, indent=2) + "\n", encoding="utf-8"
-    )
-    (ROOT / "validation_results.json").write_text(
-        json.dumps(results, indent=2) + "\n", encoding="utf-8"
-    )
-
-    cat_importance = np.mean(np.vstack(cat_importances), axis=0)
-    lgb_importance = np.mean(np.vstack(lgb_importances), axis=0)
-    cat_normalized = cat_importance / max(float(cat_importance.sum()), 1e-12)
-    lgb_normalized = lgb_importance / max(float(lgb_importance.sum()), 1e-12)
+    # CatBoost uses base features; LightGBM additionally uses the 11
+    # inner-fold target-mean features. Align importances by feature name.
+    if not np.array_equal(cat_feature_names, features.columns.astype(str).to_numpy()):
+        raise RuntimeError("CatBoost feature names changed between validation workers.")
+    all_feature_names = list(dict.fromkeys(cat_feature_names.tolist() + lgb_feature_names.tolist()))
+    cat_imp_raw = np.mean(np.vstack(cat_importances), axis=0)
+    lgb_imp_raw = np.mean(np.vstack(lgb_importances), axis=0)
+    cat_imp_map = dict(zip(cat_feature_names.tolist(), cat_imp_raw.tolist()))
+    lgb_imp_map = dict(zip(lgb_feature_names.tolist(), lgb_imp_raw.tolist()))
+    feature_names = np.asarray(all_feature_names, dtype=str)
+    cat_imp = np.asarray([cat_imp_map.get(name, 0.0) for name in all_feature_names], dtype=float)
+    lgb_imp = np.asarray([lgb_imp_map.get(name, 0.0) for name in all_feature_names], dtype=float)
+    cat_norm = cat_imp / max(float(cat_imp.sum()), 1e-12)
+    lgb_norm = lgb_imp / max(float(lgb_imp.sum()), 1e-12)
     importance = pd.DataFrame(
         {
-            "feature": features.columns,
-            "catboost_importance": cat_importance,
-            "lightgbm_importance": lgb_importance,
-            "combined_importance": (
-                final_cat_weight * cat_normalized + final_lgb_weight * lgb_normalized
-            ),
+            "feature": feature_names,
+            "catboost_importance": cat_imp,
+            "lightgbm_importance": lgb_imp,
+            "combined_importance": DEFAULT_CATBOOST_WEIGHT * cat_norm + DEFAULT_LIGHTGBM_WEIGHT * lgb_norm,
         }
     ).sort_values("combined_importance", ascending=False)
     importance.to_csv(ROOT / "feature_importance.csv", index=False)
-
-    oof_output = pd.DataFrame(
+    pd.DataFrame(
         {
             ID_COLUMN: train_frame[ID_COLUMN].astype(str),
             "actual_hours": target_hours,
-            "catboost_predicted_hours": log_prediction_to_hours(oof_cat),
-            "lightgbm_predicted_hours": log_prediction_to_hours(oof_lgb),
-            "blended_oof_predicted_hours": log_prediction_to_hours(blended_oof),
+            "catboost_predicted_hours": _log_prediction_to_hours(np, oof_cat),
+            "lightgbm_predicted_hours": _log_prediction_to_hours(np, oof_lgb),
+            "blended_oof_predicted_hours": _log_prediction_to_hours(np, blended_oof),
         }
-    )
-    oof_output.to_csv(ROOT / "oof_predictions.csv", index=False)
-
+    ).to_csv(ROOT / "oof_predictions.csv", index=False)
     _write_validation_report(results, ROOT / "VALIDATION_REPORT.md")
-    _print_summary(results, time.perf_counter() - started)
+
+    mm, ss = divmod(int(time.perf_counter() - started), 60)
+    print()
+    print("╭────────────────────────────────────────────────────╮")
+    print("│             ML · HOUR DETECTIVE TRAINING             │")
+    print("╰────────────────────────────────────────────────────╯")
+    print(f"  Grouped CV repetitions          {args.repeats} × {CV_FOLDS}")
+    print(f"  CatBoost OOF RMSLE              {results['catboost_rmsle']:.5f}")
+    print(f"  LightGBM OOF RMSLE              {results['lightgbm_rmsle']:.5f}")
+    print(f"  Blended OOF RMSLE               {results['ensemble_rmsle']:.5f}")
+    print(f"  Fold mean ± sample SD           {results['fold_mean']:.5f} ± {results['fold_sd']:.5f}")
+    print(f"  Projects                        {results['rows']:,}")
+    print(f"  LightGBM features                {results['lightgbm_features']}")
+    print(f"  Training time                   {mm:02d}:{ss:02d}")
+    print("  Haggle prediction script        READY")
+    print("  Local validation is not a leaderboard result.")
+    print("  Next step: python test_submission.py\n")
     if args.details:
-        _print_details(results)
+        for fold in folds:
+            print(
+                f"  Repeat {fold['repeat']} fold {fold['fold']}: "
+                f"Cat={fold['catboost_rmsle']:.5f}, "
+                f"LGB={fold['lightgbm_rmsle']:.5f}, "
+                f"Blend={fold['ensemble_rmsle']:.5f}"
+            )
 
 
 if __name__ == "__main__":

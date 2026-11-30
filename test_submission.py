@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit
 
-from config import ID_COLUMN, MAX_TARGET_HOURS, ROOT, TARGET_COLUMN
+from config import ID_COLUMN, MAX_TARGET_HOURS, ROOT, TARGET_COLUMN, TARGET_DERIVED_COLUMNS
 from data_utils import load_training_data
 from features import make_features, make_train_test_features
 
@@ -28,6 +28,7 @@ SCRIPT_FILES = (
     "data_utils.py",
     "features.py",
     "models.py",
+    "target_encoding.py",
     "predict.py",
     "model_config.json",
 )
@@ -69,10 +70,16 @@ def main() -> None:
     train_idx, test_idx = next(splitter.split(features, target, groups=groups))
 
     training_part = frame.iloc[train_idx].copy()
+    # Derive the test schema from the same shared label-column definition as
+    # predict.py. This prevents the validation harness from drifting from the
+    # runner contract when a label-only column is added later.
     test_part = frame.iloc[test_idx].drop(
-        columns=[c for c in (TARGET_COLUMN, "log_hours", "hours_bucket") if c in frame],
+        columns=[column for column in TARGET_DERIVED_COLUMNS if column in frame.columns],
         errors="ignore",
     )
+    expected_test_columns = set(training_part.columns) - set(TARGET_DERIVED_COLUMNS)
+    if set(test_part.columns) != expected_test_columns:
+        raise RuntimeError("The synthetic test.csv schema does not match the Haggle contract.")
 
     # Check schema alignment under two common edge cases: a category unseen
     # during training and a numeric feature that is entirely missing in test.
@@ -84,8 +91,17 @@ def main() -> None:
     edge_train_x, edge_test_x, edge_categories = make_train_test_features(
         training_part, edge_test
     )
+    forbidden_model_inputs = set(TARGET_DERIVED_COLUMNS) | {ID_COLUMN}
+    leaked_features = sorted(set(edge_train_x.columns) & forbidden_model_inputs)
+    if leaked_features:
+        raise RuntimeError(f"Label-derived or ID columns entered model features: {leaked_features}")
     if list(edge_train_x.columns) != list(edge_test_x.columns):
         raise RuntimeError("Train/test feature columns do not align for edge-case input.")
+    # The raw test schema is checked above; engineered features are derived
+    # from those raw columns and therefore need not appear as raw CSV columns.
+    full_train_x, full_test_x, _ = make_train_test_features(training_part, test_part)
+    if list(full_train_x.columns) != list(full_test_x.columns):
+        raise RuntimeError("A model feature cannot be constructed from synthetic test.csv.")
     if "author_prior_projects" in edge_categories and not edge_test_x[
         "author_prior_projects"
     ].eq("__UNSEEN_TEST_CATEGORY__").all():
@@ -144,6 +160,7 @@ def main() -> None:
     print("  Project IDs and row order      PASS")
     print("  Prediction value range         PASS")
     print("  Train/test edge-case schema    PASS")
+    print("  No label/ID feature leakage    PASS")
     print("  Stale output protection        PASS")
     print()
     print(f"  Predictor runtime               {elapsed:,.1f} seconds")

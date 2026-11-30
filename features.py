@@ -230,6 +230,41 @@ def make_features(
     return features, categorical_columns
 
 
+
+def clean_tree_feature_schema(
+    train_x: pd.DataFrame,
+    other_x: pd.DataFrame | None = None,
+    categorical_columns: Iterable[str] = (),
+) -> tuple[pd.DataFrame, pd.DataFrame | None, list[str], list[str]]:
+    """Remove tree-irrelevant columns using training rows only.
+
+    Drops constant columns, derived ``__log1p`` copies (trees can split on the
+    raw values), and exact duplicate columns. The training schema determines
+    the retained columns, which are applied unchanged to the other matrix.
+    """
+    constant = [
+        column for column in train_x.columns
+        if train_x[column].nunique(dropna=False) <= 1
+    ]
+    log_copies = [column for column in train_x.columns if column.endswith("__log1p")]
+    duplicate = train_x.T.duplicated(keep="first")
+    duplicate_columns = train_x.columns[duplicate].tolist()
+    drop_columns = list(dict.fromkeys(constant + log_copies + duplicate_columns))
+    keep_columns = [column for column in train_x.columns if column not in set(drop_columns)]
+
+    clean_train = train_x.loc[:, keep_columns].copy()
+    clean_other = None
+    if other_x is not None:
+        missing = [column for column in keep_columns if column not in other_x.columns]
+        if missing:
+            raise ValueError(f"Validation/test features are missing: {missing[:8]}")
+        clean_other = other_x.loc[:, keep_columns].copy()
+        if list(clean_train.columns) != list(clean_other.columns):
+            raise RuntimeError("Tree train/validation feature schemas do not match.")
+
+    categories = [column for column in categorical_columns if column in keep_columns]
+    return clean_train, clean_other, categories, drop_columns
+
 def make_train_test_features(
     train_frame: pd.DataFrame, test_frame: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:

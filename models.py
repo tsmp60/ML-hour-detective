@@ -1,11 +1,14 @@
-"""CPU-friendly model factories and RMSLE helpers."""
+"""Lazy CPU model factories and RMSLE helpers.
+
+Optional boosting libraries are imported only when their model factory is
+called, so a failure in one library does not prevent the other model family
+from running.
+"""
 from __future__ import annotations
 
 from typing import Iterable
 
 import numpy as np
-from catboost import CatBoostRegressor
-from lightgbm import LGBMRegressor
 
 from config import (
     DEFAULT_LIGHTGBM_LEARNING_RATE,
@@ -19,8 +22,10 @@ from config import (
 )
 
 
-def build_catboost(iterations: int, seed: int) -> CatBoostRegressor:
-    """Create the selected CatBoost regressor for the log-hours target."""
+def build_catboost(iterations: int, seed: int):
+    """Create the selected CatBoost regressor; import CatBoost on demand."""
+    from catboost import CatBoostRegressor
+
     return CatBoostRegressor(
         iterations=max(100, int(iterations)),
         depth=6,
@@ -46,8 +51,10 @@ def build_lightgbm(
     reg_lambda: float = DEFAULT_LIGHTGBM_REG_LAMBDA,
     reg_alpha: float = DEFAULT_LIGHTGBM_REG_ALPHA,
     max_bin: int = DEFAULT_LIGHTGBM_MAX_BIN,
-) -> LGBMRegressor:
-    """Create a deterministic, regularized LightGBM CPU regressor."""
+):
+    """Create the deterministic, regularized LightGBM CPU regressor."""
+    from lightgbm import LGBMRegressor
+
     seed = int(seed)
     return LGBMRegressor(
         objective="regression",

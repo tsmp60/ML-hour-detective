@@ -1,60 +1,55 @@
-# ML — Hour Detective validation report
+# Hour Detective validation report
 
-## Validation results
+## Previously completed production baseline
 
-- **OOF blended RMSLE (development diagnostic):** 0.65834
-- **LightGBM ensemble RMSLE:** 0.66012
-- **CatBoost RMSLE:** 0.66604
-- **Median baseline RMSLE:** 0.96672
-- **Deployed blend weight:** CatBoost 0.250; LightGBM 0.750
+User-reported local run: 3 repeats × 5 StratifiedGroupKFold folds, exact duplicate
+feature rows grouped together.
 
-Lower RMSLE is better. These are local cross-validation results, not a Haggle
-leaderboard score or a guarantee about the hidden 500 projects. The 0.25/0.75 blend weight was selected during model development using the
-supplied training data. Therefore the blended OOF score is a model-selection
-diagnostic, not a fully independent estimate. The individual model OOF scores
-are shown separately, and Haggle's hidden evaluation remains the final test.
+| Model | Pooled OOF RMSLE | Fold mean ± sample SD |
+|---|---:|---:|
+| CatBoost | 0.66287 | 0.66571 ± 0.02192 |
+| Three-seed LightGBM | 0.65442 | 0.65855 ± 0.01815 |
+| 75/25 blend | **0.65398** | **0.65713 ± 0.01912** |
 
-## Validation design
+The blend won 11/15 paired folds against LightGBM alone. The user's local
+baseline `python test_submission.py` passed all listed checks, measured 27.3
+seconds, and produced a diagnostic holdout RMSLE of 0.6686.
 
-- 5-fold `StratifiedGroupKFold` on the supplied training projects.
-- Exact duplicate model-input rows remain together in a fold.
-- Fixed model iteration counts; no scored fold is used for early stopping.
-- The same three LightGBM seeds used by `predict.py` are averaged in every fold.
-- The CatBoost validation seed matches the final predictor seed.
-- A fixed 0.25 CatBoost / 0.75 LightGBM blend is used in both validation and
-  the final predictor. This weight was selected during development on this
-  training set, so the blended OOF score is a development diagnostic.
-- The target is `log1p(hours_spent)`, which matches RMSLE for non-negative values.
-- `project_id`, `hours_spent`, `log_hours`, and `hours_bucket` are excluded from
-  model features. The last two are label-derived columns in the training CSV.
+## Target-encoding screen
 
-### Fold-level scores
+An isolated one-seed LightGBM experiment on the same 3 × 5 grouped folds gave:
 
-- Fold 1: CatBoost 0.64364; three-seed LightGBM 0.65122
-- Fold 2: CatBoost 0.64217; three-seed LightGBM 0.64097
-- Fold 3: CatBoost 0.68668; three-seed LightGBM 0.67756
-- Fold 4: CatBoost 0.69310; three-seed LightGBM 0.67438
-- Fold 5: CatBoost 0.66291; three-seed LightGBM 0.65573
+| Measure | Baseline | Alpha-300 target means |
+|---|---:|---:|
+| Mean fold RMSLE | 0.658669 | **0.658343** |
+| Fold SD | 0.019305 | **0.017979** |
+| Pooled OOF RMSLE | 0.653664 | **0.653259** |
+| Paired wins | — | 10/15 |
 
-## Model design
+Paired mean fold improvement was 0.000326 with paired-difference SD 0.002277.
+The improvement is small, and one of the three repeat-level results worsened.
+This was a one-seed screen, not a full evaluation of the final production
+blend.
 
-- CatBoost handles categorical project metadata and non-linear interactions.
-- LightGBM is the main model; three deterministic runs are averaged.
-- Ordered numeric views are added for the author-history and account-age bands,
-  while the original categories are retained.
-- A fixed 0.25 CatBoost / 0.75 LightGBM blend combines the two model families.
-- Predictions are clipped to the documented 140.7-hour target cap.
-- `predict.py` retrains from the supplied `train.csv` and does not need internet
-  access or pre-trained model binaries.
+## Current package status
 
-## Limitations
+The submitted `predict.py` now uses the same target-encoding method for
+LightGBM, and `cv_worker.py` has been updated so `python train.py --details`
+validates that same design. **No full three-seed-plus-CatBoost result for this
+updated architecture is claimed yet.** Run the commands below locally and use
+the new output as the final validation record:
 
-The training set contains 4,500 rows and has a strongly right-skewed target.
-The validation folds are random grouped splits, while the hidden 500-project
-set may differ in distribution. Hyperparameter choices were explored using the
-supplied training data, so this is a development estimate rather than an
-untouched benchmark. Only Haggle's hidden score establishes competition
-performance.
+```bash
+python train.py --details
+python test_submission.py
+```
 
-No external datasets, scraping, owner lookups, competitor code, or competitor
-predictions are used.
+The first command is development-time repeated CV and is not subject to
+Haggle's 10-minute prediction limit. The second command tests the exact Haggle
+entry point locally. The updated predictor passed the local submission harness in this build
+environment: all checks passed, runtime 17.3 seconds, diagnostic holdout RMSLE
+0.6610. Recheck on the submission computer because hardware and library versions
+may differ. The holdout RMSLE is not a Haggle leaderboard score.
+
+Do not treat local CV as a leaderboard result. Do not select settings using the
+noisy live score.
