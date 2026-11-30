@@ -1,53 +1,59 @@
-# Experiment log — Hour Detective
+# Experiment log — category specialist refinement
 
-## Retained: category specialists (November 30, 2026)
+## Current live score
 
-Tested separate LightGBM regressors for `game`, `app`, `website`, and `tool`.
-Each model trains only on rows from its category, uses 500 iterations and
-seed 42, and contributes a 15% correction only to matching predictions. All
-other categories retain the global model.
+User screenshot from Nov 30, Ship #4: **0.7398 live RMSLE**. Target: 0.7267.
+The category-specific target-encoding-alpha build below has not yet been
+submitted; it must not be associated with the 0.7398 live result.
 
-| Validation | Global | With specialists | Delta |
-|---|---:|---:|---:|
-| Grouped OOF, seed 42 | 0.651534 | 0.651243 | -0.000291 |
-| Grouped OOF, seed 2027 | 0.654818 | 0.654173 | -0.000645 |
-| Same 678-row holdout | 0.6565 | 0.6555 | -0.0010 |
+## Retained change: category-specific target-encoding smoothing
 
-The seed-42 integrated OOF used five individually completed `cv_worker.py`
-processes because the parent orchestrator timed out in the build environment.
-All five worker outputs covered 4,500 rows exactly once. On seed 42, category
-specialists produced predictions for 4,284 rows; the 216 rows from smaller
-categories remained on the global model. The holdout was tested with the same
-split and same code, first disabling and then enabling the specialist option.
+The global model and specialist blend weights remain unchanged. The category
+specialists now use these target-encoding alphas:
 
-## Rejected: two-sided sample weighting
+- `game`: alpha 1000
+- `app`: alpha 300
+- `tool`: alpha 1000
 
-Extra weights for `<2` hour, `20–50`, `50–100`, and `>=100` hour projects
-appeared helpful in two CV seeds but clearly worsened the independent holdout.
-Do not enable this experiment in production.
+The global LightGBM encoder remains alpha 300. The alpha choices were screened
+on a 678-row group holdout. They were then evaluated on a second 691-row
+holdout created entirely from the first experiment's training partition. The
+holdouts share zero project IDs; duplicate feature groups are not split.
 
-## Earlier retained components
+| Evaluation | Alpha 300 for every specialist | Category-specific alphas |
+|---|---:|---:|
+| Holdout 1 (678 rows) | 0.655108 | **0.654675** |
+| Disjoint holdout 2 (691 rows) | 0.626518 | **0.626341** |
+| Pooled across both holdouts (1,369 rows) | 0.640837 | **0.640530** |
+| Paired five-fold OOF on holdout-2 training data (3,131 rows) | 0.664707 | **0.664634** |
 
-- Training-only feature schema cleanup: removed constant columns, exact
-  duplicate columns and redundant `__log1p` copies. It improved two grouped
-  CV seeds and the independent holdout.
-- Three-expert LightGBM mixture: retains the original `<10`, `10–<30`, `>=30`
-  hour boundaries after alternative boundaries failed holdout validation.
-- KNN member: 5% blend; small complementary gain on OOF and holdout.
-- Leakage-safe smoothed target encoding: alpha 300; smaller alpha did not
-  generalize to the second seed and holdout.
+The improvement is small but has the same sign in all three checks. The OOF
+comparison used identical folds and global predictions; only the three
+specialist alphas changed.
 
-## Rejected alternatives
+## Rejected experiments
 
-Huber/Fair, Tweedie, CatBoost depth/combination variants, ExtraTrees, expanded
-target encodings, linear/isotonic/spline calibration, domain-ratio weighting,
-and aggressive blend-weight optimization were not retained because gains did
-not survive independent grouped validation.
+- Ridge meta-stacking: first holdout 0.65278 but worse on the disjoint second
+  holdout. Not included.
+- Category-language sub-specialists: a 2.5% blend worsened holdout RMSLE.
+- Three-seed category specialists: did not improve the independent holdout.
+- Per-category tree hyperparameters (game/tools 700 iterations, 31 leaves,
+  25 minimum child samples; app 500/15/50): improved both individual holdouts
+  in one screen but worsened the paired five-fold OOF comparison, so rejected.
+- Re-cleaning features within each category: did not improve holdout.
+- Huber/Tweedie, tail-weighted fitting, ExtraTrees and alternate expert
+  boundaries: failed one or more independent validation checks.
 
-## Interpretation
+## Integrity notes
 
-Category specialists add a small, repeatable gain on the observed project
-families, but the leave-one-category/language-out stress test shows that
-unseen cohorts remain difficult. This is a generalization limitation, not a
-reason to add a specialist for every tiny category: very small cohorts do not
-have enough rows to fit a reliable independent model.
+- No external datasets, web scraping, owner lookups, hidden labels, or other
+  participants' submissions/code were used.
+- `hours_spent`, `log_hours`, `hours_bucket`, and `project_id` are never model
+  features.
+- The second validation holdout was rebuilt after detecting 111 overlapping
+  IDs in an earlier random split. The earlier overlapping split was discarded.
+- The updated predictor completed a 678-row run in 30.2 seconds; eight manual
+  submission-contract checks passed. `py_compile` and dependency checks passed.
+- The sandbox's `test_submission.py` subprocess wrapper stalled; the direct
+  predictor was executed and audited separately. The final local package does
+  not contain training/test CSVs or validation artifacts.

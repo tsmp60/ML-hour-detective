@@ -44,8 +44,10 @@ from config import (
     DEFAULT_CLEAN_TREE_FEATURES,
     DEFAULT_USE_CATEGORY_EXPERTS,
     DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+    DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS,
     DEFAULT_CATEGORY_EXPERT_ITERATIONS,
     DEFAULT_CATEGORY_EXPERT_SEED,
+    DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
     DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
     DEFAULT_CATEGORY_EXPERT_CATEGORIES,
     ID_COLUMN,
@@ -155,18 +157,19 @@ are paired because all models use the same splits within each repetition.
 - CatBoost and LightGBM receive the same training and validation rows.
 - The base model uses the fixed 0.25 CatBoost / 0.75 LightGBM blend. The final
   prediction blends that base model with a three-expert LightGBM mixture,
-  then adds a small 5% nearest-neighbour member, and applies a 15% category
-  specialist blend only to the four well-represented project categories.
+  then adds a small 5% nearest-neighbour member and applies category-specific
+  specialist weights to game, app and tool rows.
 - A small KNN member uses 15 preselected numeric features plus downweighted
   one-hot project categories, with robust scaling and distance weighting.
 - The classifier routes projects into `<10`, `10–<30`, and `>=30` hour ranges;
   each expert predicts continuous `log1p(hours_spent)`. The classifier uses
   training labels derived from `hours_spent`; `hours_bucket` is never a feature.
-- Four additional LightGBM specialists are trained only on `game`, `app`,
-  `website`, and `tool` training rows. Their predictions are blended at 15%
-  only for matching validation/test categories. Smaller or unseen categories
-  keep the global ensemble prediction. This setting passed two grouped CV
-  seeds and the separate holdout before integration.
+- Three additional LightGBM specialists are trained only on `game`, `app`, and
+  `tool` training rows. Their category-specific blend weights are 20%, 10%,
+  and 10%; `website` and smaller/unseen categories use the global prediction.
+- Specialist target-encoding smoothing is category-specific: `game` 1000,
+  `app` 300, and `tool` 1000. The global LightGBM target-encoding alpha remains
+  300. These values are recorded in `model_config.json`.
 - LightGBM also receives 11 inner-fold, group-safe smoothed target-mean
   features; CatBoost and the three experts retain the original feature matrix.
 - The target is `log1p(hours_spent)`, which matches RMSLE for non-negative values.
@@ -298,14 +301,21 @@ def main() -> None:
                 + knn_blend_weight * knn_pred
             )
             category_blended_pred = ensemble_pred.copy()
-            category_weight = (
-                DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT
-                if DEFAULT_USE_CATEGORY_EXPERTS
-                else 0.0
+            category_values = (
+                features.iloc[valid_idx]["project_category"]
+                .fillna("__MISSING__").astype(str).to_numpy()
+            )
+            category_weight_map = (
+                DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS if DEFAULT_USE_CATEGORY_EXPERTS else {}
+            )
+            row_category_weights = np.asarray(
+                [category_weight_map.get(value, DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT)
+                 for value in category_values],
+                dtype=float,
             )
             category_blended_pred[category_mask] = (
-                (1.0 - category_weight) * ensemble_pred[category_mask]
-                + category_weight * category_pred[category_mask]
+                (1.0 - row_category_weights[category_mask]) * ensemble_pred[category_mask]
+                + row_category_weights[category_mask] * category_pred[category_mask]
             )
             folds.append(
                 {
@@ -345,13 +355,24 @@ def main() -> None:
     if DEFAULT_USE_CATEGORY_EXPERTS:
         if np.any(category_count[category_mask] != args.repeats):
             raise RuntimeError("Category-specialist predictions are missing from one or more CV repeats.")
-        category_weight = DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT
+        category_weight_map = DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS
     else:
-        category_weight = 0.0
+        category_weight_map = {}
+    all_category_values = (
+        features["project_category"].fillna("__MISSING__").astype(str).to_numpy()
+    )
+    all_category_weights = np.asarray(
+        [category_weight_map.get(value, DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT)
+         for value in all_category_values],
+        dtype=float,
+    )
     blended_oof = global_blended_oof.copy()
     blended_oof[category_mask] = (
-        (1.0 - category_weight) * global_blended_oof[category_mask]
-        + category_weight * category_oof[category_mask]
+        (1.0 - all_category_weights[category_mask]) * global_blended_oof[category_mask]
+        + all_category_weights[category_mask] * category_oof[category_mask]
+    )
+    category_weight = (
+        float(np.mean(all_category_weights[category_mask])) if category_mask.any() else 0.0
     )
     global_median = np.log1p(np.median(target_hours))
     baseline_score = float(np.sqrt(np.mean(np.square(target_log - global_median))))
@@ -379,6 +400,8 @@ def main() -> None:
         ),
         "category_expert_coverage": int(category_mask.sum()),
         "category_expert_blend_weight": float(category_weight),
+        "category_expert_blend_weights": dict(DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS),
+        "category_expert_target_encoding_alphas": dict(DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS),
         "ensemble_rmsle": _rmsle_from_log(np, target_log, blended_oof),
         "fold_mean": float(np.mean(fold_scores)),
         "fold_sd": float(np.std(fold_scores, ddof=1)) if len(fold_scores) > 1 else 0.0,
@@ -430,8 +453,10 @@ def main() -> None:
         "clean_tree_features": bool(DEFAULT_CLEAN_TREE_FEATURES),
         "use_category_experts": bool(DEFAULT_USE_CATEGORY_EXPERTS),
         "category_expert_blend_weight": float(DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT),
+        "category_expert_blend_weights": dict(DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS),
         "category_expert_iterations": int(DEFAULT_CATEGORY_EXPERT_ITERATIONS),
         "category_expert_seed": int(DEFAULT_CATEGORY_EXPERT_SEED),
+        "category_expert_target_encoding_alphas": dict(DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS),
         "category_expert_min_train_rows": int(DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS),
         "category_expert_categories": list(DEFAULT_CATEGORY_EXPERT_CATEGORIES),
     }

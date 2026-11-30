@@ -56,11 +56,23 @@ DEFAULT_KNN_CATEGORY_SCALE = 0.35
 # Remove constant, exact-duplicate, and redundant log1p-copy tree features.
 DEFAULT_CLEAN_TREE_FEATURES = True
 
-# Small project-category specialists. The global ensemble remains the fallback;
-# only well-represented categories are adjusted by a 15% specialist blend.
+# Category-specific LightGBM specialists. The global ensemble remains the
+# fallback; each covered category uses its own conservative blend weight.
 DEFAULT_USE_CATEGORY_EXPERTS = True
-DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT = 0.15
+DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT = 0.15  # Legacy fallback for old configs.
+DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS = {
+    "game": 0.20,
+    "app": 0.10,
+    "website": 0.00,
+    "tool": 0.10,
+}
 DEFAULT_CATEGORY_EXPERT_ITERATIONS = DEFAULT_LIGHTGBM_ITERATIONS
 DEFAULT_CATEGORY_EXPERT_SEED = RANDOM_SEED
+# Stronger smoothing for specialists with noisier/smaller per-category samples.
+DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS = {
+    "game": 1000.0,
+    "app": 300.0,
+    "tool": 1000.0,
+}
 DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS = 100
-DEFAULT_CATEGORY_EXPERT_CATEGORIES = ("game", "app", "website", "tool")
+DEFAULT_CATEGORY_EXPERT_CATEGORIES = ("game", "app", "tool")

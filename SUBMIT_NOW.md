@@ -1,30 +1,22 @@
-# Submission checklist — category-specialist build
+# Submit the category-alpha candidate
 
-1. Back up your repository.
-2. Extract this package into your repository, replacing the updated source
-   files. Keep your existing `.git` folder.
-3. Keep `train.csv` and `test.csv` local; do not commit either file.
-4. Install the direct dependencies:
+1. Back up your existing repository.
+2. Extract this project over the existing repository, preserving `.git`.
+3. Install/check dependencies:
 
    ```bash
    pip install -r requirements.txt
-   ```
-
-5. Verify the environment:
-
-   ```bash
    python check_environment.py
    ```
-
-6. Run the submission check:
+4. Run the local submission test:
 
    ```bash
    python test_submission.py
    ```
 
-7. Commit and push the source files, then create a new Haggle ship.
+5. Commit the source/config/report changes and push to GitHub.
+6. Create a new Haggle ship and record the new live RMSLE.
 
-The latest predictor test with category specialists enabled passed all 8
-checks in 24.9 seconds and scored 0.6555 on a local 678-row holdout. That is a
-local diagnostic, not a Haggle leaderboard score. The new specialist blend
-has not been submitted from this account and does not guarantee 0.7267.
+The current screenshot score is 0.7398. The category-specific-alpha change in
+this package has not yet been submitted, so do not attribute a new leaderboard
+score to it until Haggle evaluates the ship.

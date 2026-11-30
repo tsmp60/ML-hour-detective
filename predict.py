@@ -45,8 +45,10 @@ from config import (
     DEFAULT_CLEAN_TREE_FEATURES,
     DEFAULT_USE_CATEGORY_EXPERTS,
     DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+    DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS,
     DEFAULT_CATEGORY_EXPERT_ITERATIONS,
     DEFAULT_CATEGORY_EXPERT_SEED,
+    DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
     DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
     DEFAULT_CATEGORY_EXPERT_CATEGORIES,
     ID_COLUMN,
@@ -102,8 +104,10 @@ def _load_settings() -> dict:
         "clean_tree_features": DEFAULT_CLEAN_TREE_FEATURES,
         "use_category_experts": DEFAULT_USE_CATEGORY_EXPERTS,
         "category_expert_blend_weight": DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+        "category_expert_blend_weights": dict(DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS),
         "category_expert_iterations": DEFAULT_CATEGORY_EXPERT_ITERATIONS,
         "category_expert_seed": DEFAULT_CATEGORY_EXPERT_SEED,
+        "category_expert_target_encoding_alphas": dict(DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS),
         "category_expert_min_train_rows": DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
         "category_expert_categories": list(DEFAULT_CATEGORY_EXPERT_CATEGORIES),
     }
@@ -228,6 +232,22 @@ def _load_settings() -> dict:
     ):
         raise ValueError("model_config.json category_expert_blend_weight must be between 0 and 1.")
     defaults["category_expert_blend_weight"] = float(category_weight)
+    category_weights = defaults.get("category_expert_blend_weights")
+    if not isinstance(category_weights, dict):
+        raise ValueError("model_config.json category_expert_blend_weights must be an object.")
+    cleaned_category_weights = {}
+    for name, value in category_weights.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Category specialist weight keys must be non-empty strings.")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not np.isfinite(value)
+            or not 0.0 <= float(value) <= 1.0
+        ):
+            raise ValueError(f"Category specialist weight for {name!r} must be between 0 and 1.")
+        cleaned_category_weights[name] = float(value)
+    defaults["category_expert_blend_weights"] = cleaned_category_weights
     for key in ("category_expert_iterations", "category_expert_min_train_rows"):
         value = defaults.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -235,6 +255,17 @@ def _load_settings() -> dict:
     category_seed = defaults.get("category_expert_seed")
     if isinstance(category_seed, bool) or not isinstance(category_seed, int):
         raise ValueError("model_config.json category_expert_seed must be an integer.")
+    category_alphas = defaults.get("category_expert_target_encoding_alphas")
+    if not isinstance(category_alphas, dict):
+        raise ValueError("model_config.json category_expert_target_encoding_alphas must be an object.")
+    cleaned_category_alphas = {}
+    for name, value in category_alphas.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Category target-encoding alpha keys must be non-empty strings.")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value <= 0:
+            raise ValueError(f"Category target-encoding alpha for {name!r} must be positive and finite.")
+        cleaned_category_alphas[name] = float(value)
+    defaults["category_expert_target_encoding_alphas"] = cleaned_category_alphas
     category_values = defaults.get("category_expert_categories")
     if not isinstance(category_values, list) or not category_values or any(
         not isinstance(value, str) or not value.strip() for value in category_values
@@ -523,13 +554,16 @@ def main() -> None:
                 file=sys.stderr,
             )
 
-    # Category-specific LightGBM members specialize on the four well-sampled
-    # project families. Each model is trained only on its own category; rows
-    # from small/unseen categories retain the global ensemble prediction.
-    # The 15% blend is applied only where a matching specialist completed.
+    # Category-specific LightGBM members specialize on well-sampled project
+    # families. Each model is trained only on its own category; rows from
+    # small/unseen categories retain the global ensemble. Each category uses
+    # its configured blend weight and specialist-specific target-encoding alpha.
     if (
         settings["use_category_experts"]
-        and settings["category_expert_blend_weight"] > 0
+        and max(
+            settings["category_expert_blend_weights"].values(),
+            default=settings["category_expert_blend_weight"],
+        ) > 0
         and "project_category" in x_train.columns
         and _time_guard(started, "project-category specialists")
     ):
@@ -555,7 +589,9 @@ def main() -> None:
                     category_target,
                     category_test_x,
                     category_groups,
-                    alpha=float(settings.get("target_encoding_alpha", DEFAULT_TARGET_ENCODING_ALPHA)),
+                    alpha=float(settings["category_expert_target_encoding_alphas"].get(
+                        category_value, settings.get("target_encoding_alpha", DEFAULT_TARGET_ENCODING_ALPHA)
+                    )),
                     include_pairs=True,
                     add_target=True,
                     add_frequency=False,
@@ -597,14 +633,26 @@ def main() -> None:
 
         category_mask = np.isfinite(category_prediction)
         if category_mask.any():
-            category_weight = float(settings["category_expert_blend_weight"])
-            blended_log[category_mask] = (
-                (1.0 - category_weight) * blended_log[category_mask]
-                + category_weight * category_prediction[category_mask]
+            if "project_category" not in x_test.columns:
+                raise RuntimeError("project_category is required for category-specialist blending.")
+            category_values_test = (
+                x_test["project_category"].fillna("__MISSING__").astype(str).to_numpy()
             )
+            weight_map = settings["category_expert_blend_weights"]
+            row_weights = np.asarray(
+                [weight_map.get(value, settings["category_expert_blend_weight"])
+                 for value in category_values_test],
+                dtype=float,
+            )
+            blend_mask = category_mask & (row_weights > 0.0)
+            blended_log[blend_mask] = (
+                (1.0 - row_weights[blend_mask]) * blended_log[blend_mask]
+                + row_weights[blend_mask] * category_prediction[blend_mask]
+            )
+            used_weights = sorted(set(row_weights[blend_mask].round(4).tolist()))
             print(
-                f"Category-specialist blend: PASS ({category_mask.sum()} rows; "
-                f"{', '.join(trained_categories)}; weight {category_weight:.2f})",
+                f"Category-specialist blend: PASS ({blend_mask.sum()} rows; "
+                f"{', '.join(trained_categories)}; weights {used_weights})",
                 flush=True,
             )
 

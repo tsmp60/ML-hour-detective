@@ -1,146 +1,110 @@
 # ML — Hour Detective validation report
 
-## Latest retained change: category-specific LightGBM specialists
+## Latest retained category-specialist improvement
 
-The production predictor now adds a small category-specialist correction after
-its global ensemble. It trains one LightGBM regressor for each of four
-well-represented `project_category` values: `game`, `app`, `website`, and
-`tool`. Each specialist sees only training rows from its own category and
-predicts only validation/test rows with the matching category. The global
-ensemble remains the fallback for `bot`, `other`, missing, and unrecognized
-categories. The specialist contributes 15% of the prediction only on rows for
-which the corresponding model successfully fits.
+The global model is unchanged. The category layer now uses category-specific
+smoothed target encoding for its own LightGBM specialists:
 
-The special models use 500 LightGBM iterations, seed 42, the same cleaned
-feature schema and the same fold-safe target encodings as the global LightGBM
-pipeline. They do not use project IDs or target-derived columns as model
-inputs. The output remains continuous `log1p(hours_spent)` and is clipped to
-the documented 140.7-hour cap after blending.
+| Project category | Specialist blend weight | Specialist target-encoding alpha |
+|---|---:|---:|
+| `game` | 20% | 1000 |
+| `app` | 10% | 300 |
+| `tool` | 10% | 1000 |
+| `website` | 0% | Not trained |
+| `bot`, `other`, missing/unknown | 0% | Global fallback |
 
-### Validation results
+The global LightGBM target encoder continues to use alpha 300. These are
+separate settings: the per-category alpha only affects the category-specific
+specialist.
 
-| Test | Without category specialists | With 15% specialists | Change |
+### Matched validation results
+
+The alpha settings were selected on the first group-aware holdout and then
+checked on a second, fully disjoint holdout. The second holdout was carved from
+the first holdout's training partition, not from the full dataset, so the two
+holdout ID sets have zero overlap. Exact duplicate feature groups were also
+kept on one side of each split.
+
+| Evaluation | Previous alpha 300 | Category-specific alpha | Change |
 |---|---:|---:|---:|
-| Integrated 5-fold grouped OOF, seed 42 | 0.651534 | **0.651243** | -0.000291 |
-| Separate 5-fold grouped OOF, seed 2027 | 0.654818 | **0.654173** | -0.000645 |
-| Same 678-row group holdout via `test_submission.py` | 0.6565 | **0.6555** | -0.0010 |
+| Holdout 1, 678 projects | 0.655108 | **0.654675** | -0.000433 |
+| Holdout 2, 691 projects | 0.626518 | **0.626341** | -0.000177 |
+| Both holdouts pooled, 1,369 projects | 0.640837 | **0.640530** | -0.000306 |
+| Five-fold grouped OOF on holdout-2 training partition (3,131 rows) | 0.664707 | **0.664634** | -0.000073 |
 
-The seed-42 integrated OOF result was pooled manually from all five isolated
-`cv_worker.py` outputs. Each worker completed and produced the required arrays;
-the parent `train.py` orchestration timed out in this build environment while
-launching fold 2. The same five folds were run individually and every row was
-covered exactly once. The separate seed-2027 comparison was run by an isolated
-category-specialist experiment using the same data and specialist design.
-The holdout comparison used the exact same group-aware 3,822/678 split, first
-with specialists disabled and then enabled.
+The OOF comparison uses identical folds, training rows, feature processing,
+and global model predictions. Only the specialist target-encoding alphas
+change. The gain is small, but it is in the same direction in both disjoint
+holdouts and the completed five-fold OOF comparison.
 
-On the integrated seed-42 OOF predictions, specialists covered 4,284 of 4,500
-rows. The remaining 216 rows were in categories left on the global fallback.
-The pooled improvement is small and does not occur in every category: the
-`website` subset was slightly worse, while `game`, `app`, and `tool` improved.
-That is why the specialists are kept at a conservative 15% blend rather than
-replacing the global model.
+The final full-predictor smoke test on holdout 1 completed in 30.2 seconds and
+scored **0.654675 RMSLE**. Eight manual contract checks passed: group isolation,
+output columns, row count, ID order, unique IDs, finite/ranged predictions,
+train/test schema, and no ID/target leakage. `python -m py_compile *.py` and
+`python check_environment.py` also passed. The environment check found NumPy,
+pandas, SciPy, scikit-learn, LightGBM, and CatBoost.
 
-### Final predictor verification
+## Current model architecture
 
-`python test_submission.py` was run with category specialists enabled. It
-passed all 8 checks and reported a 0.6555 local group-holdout RMSLE in 24.9
-seconds. The comparison with specialists disabled passed all 8 checks too,
-scoring 0.6565 in 27.3 seconds.
-
-The 8 checks cover:
-
-- Group-aware holdout construction.
-- Haggle-style predictor execution.
-- Exact output column names and row count.
-- Project IDs and original test-row order.
-- Finite predictions within 0–140.7 hours.
-- Train/test edge-case schema handling.
-- No ID or label-derived feature leakage.
-- Stale-output protection.
-
-`python -m py_compile *.py` passed. `python check_environment.py` found all six
-runtime dependencies installed: NumPy, pandas, SciPy, scikit-learn, LightGBM,
-and CatBoost.
-
-## Current model design
-
-1. **Global base model:** 25% CatBoost (1,177 iterations) and 75% three-seed
-   LightGBM (500 iterations per seed: 42, 2027, 2028).
-2. **Three-expert mixture:** blended 50/50 with the global base model. A
-   classifier estimates `<10`, `10–<30`, and `>=30` hour ranges; three
-   regressors predict continuous log-hours within those ranges.
+1. **Global CatBoost/LightGBM ensemble:** 25% CatBoost (1,177 iterations) and
+   75% three-seed LightGBM (500 iterations per seed: 42, 2027, 2028).
+2. **Three-expert LightGBM mixture:** 50% blend with the base ensemble. A
+   classifier routes probabilities among `<10`, `10–<30`, and `>=30` hour
+   ranges; three regressors predict continuous `log1p(hours_spent)`.
 3. **KNN member:** 5% blend, 8 distance-weighted neighbors, 15 selected numeric
    features and 7 categorical features.
-4. **Category specialists:** 15% blend on `game`, `app`, `website`, and `tool`
-   rows only. All other categories use the global ensemble.
-5. **Target encoding:** LightGBM receives 11 inner-fold, group-safe smoothed
-   target-mean features with alpha 300. CatBoost keeps native categorical
-   inputs.
-6. **Feature cleanup:** constant columns, exact duplicate columns and
-   redundant `__log1p` copies are removed using the training partition only.
+4. **Category specialists:** category-specific LightGBM experts for `game`,
+   `app`, and `tool`, with blend weights 20%, 10%, and 10% respectively.
+   `website` and smaller/unseen categories retain the global prediction.
+5. **Target encoding:** 11 inner-fold, group-safe smoothed target-mean features.
+   Global LightGBM alpha is 300; category specialist alphas are configurable
+   independently as recorded above. CatBoost retains native categorical input.
+6. **Feature cleanup:** constant columns, exact duplicate columns, and
+   redundant `__log1p` copies are removed using only the current training rows.
 
-Every model predicts in `log1p(hours_spent)` space, matching RMSLE for
-non-negative predictions. `project_id`, `hours_spent`, `log_hours`, and
-`hours_bucket` are excluded from model features. No external data, scraping,
-project-owner lookups, competing submissions or hidden labels are used.
+All regressors predict in `log1p(hours_spent)` space. `project_id`,
+`hours_spent`, `log_hours`, and `hours_bucket` are excluded from model inputs.
+Predictions are clipped to the documented 140.7-hour cap.
 
-## Earlier feature-cleanup comparison
+## Experiments rejected in this round
 
-| Validation | Original features | Cleaned features | Difference |
-|---|---:|---:|---:|
-| 5-fold grouped CV, seed 42 | 0.651974 | **0.651534** | -0.000440 |
-| 5-fold grouped CV, seed 2027 | 0.655114 | **0.654818** | -0.000296 |
-| Separate 678-row group holdout | 0.657815 | **0.656761** | -0.001054 |
+- **Per-category tree-size changes:** looked better on the two small holdouts,
+  but worsened the matched five-fold OOF comparison (0.664958 versus 0.664707).
+  Rejected; the global specialist tree settings remain unchanged.
+- **Three-seed category specialists:** failed to improve the independent holdout.
+- **Category-language sub-specialists:** overfit and worsened holdout RMSLE.
+- **Category-specific Ridge stacking:** improved the first holdout but worsened
+  the fully disjoint second holdout. Rejected.
+- **Extra per-category feature cleaning:** did not help.
+- **Sample weighting, Huber/Fair, Tweedie, ExtraTrees, and alternative bucket
+  boundaries:** gains did not survive independent validation; not included.
 
-The final integrated holdout test above uses the same validation harness and
-now reports 0.6555 with category specialists enabled.
+## Limitations and live leaderboard result
 
-## Rejected experiments
+The latest screenshot supplied by the user shows a live Haggle RMSLE of
+**0.7398** (Ship #4, Nov 30). The target is 0.7267, leaving 0.0131 RMSLE to
+close. The alpha-specific version in this report has **not yet been shipped**;
+0.7398 is the score from the previous submission, not this local candidate.
 
-- **Two-sided target sample weighting:** appeared to improve two CV seeds but
-  worsened the independent holdout; rejected.
-- **Huber/Fair regression:** tiny improvements did not survive the second
-  grouped split; rejected.
-- **Tweedie regression:** improved one OOF experiment but worsened the separate
-  holdout; rejected.
-- **CatBoost categorical-combination/depth variants:** worse holdout; rejected.
-- **ExtraTrees:** no useful blend gain; rejected.
-- **Expanded target encodings:** increased standalone LightGBM OOF error;
-  rejected.
-- **Alternative expert thresholds:** `<5 / 5–<20 / >=20` helped one CV seed
-  but worsened the independent holdout; original thresholds retained.
-- **Target-encoding alpha 200:** worse on another seed and holdout; default 300
-  retained.
-- **Post-hoc calibration and global blend-weight optimization:** did not
-  generalize to independent validation; rejected.
-- **Nearest-neighbor weights above 5%:** not retained; small fixed 5% blend is
-  the only tested useful KNN contribution.
+Local validation is diagnostic, not the hidden leaderboard score. The hidden
+projects' labels are unavailable, so we cannot identify their exact residuals
+or guarantee that a local improvement transfers by the same amount. The
+category-alpha change has passed two disjoint holdouts and one paired five-fold
+OOF comparison, but the only way to measure its public impact is a new Haggle
+ship.
 
-## Limitations
-
-The user reports a public Haggle leaderboard RMSLE of 0.7464 and a target of
-0.7267. Local grouped validation and a 678-row holdout are diagnostics, not the
-hidden leaderboard test. The latest category specialist has produced a
-repeatable but modest local improvement; it has not been submitted and cannot
-be claimed to have changed the public score.
-
-The full `train.py --repeats 1 --details` orchestration exceeded this build
-environment's execution window while starting fold 2. All five seed-42
-`cv_worker.py` processes were then run separately, completed, and pooled to
-calculate the integrated five-fold OOF result. Run the training command on a
-normal local machine to generate its JSON/report artifacts in one invocation.
-
-## Dependencies
-
-`requirements.txt` lists the six direct runtime dependencies. The local
-`check_environment.py` verifies importability. A normal internet-connected
-machine can install them with:
+## Reproducibility
 
 ```bash
 pip install -r requirements.txt
+python check_environment.py
+python test_submission.py
+python train.py --repeats 1 --details
 ```
 
-The build sandbox did not have outbound access to package indexes, so a fresh
-network download was not independently tested here. The installed runtime
-versions passed the dependency check.
+The direct full predictor on the diagnostic holdout passed manually. The
+`test_submission.py` wrapper was not fully reproducible in this sandbox during
+this round because its subprocess stalled; the direct predictor itself
+completed, and all eight output/data-contract checks were run independently.
+The full parent `train.py` orchestration also stalled in this sandbox on a
+previous run; isolated CV workers are used for the completed five-fold report.

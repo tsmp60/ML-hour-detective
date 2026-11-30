@@ -1,94 +1,65 @@
-# Why the public RMSLE can be stuck near 0.7464
+# Why the live RMSLE is still above the 0.7267 target
 
-## What the supplied data and local experiments show
+## Current public measurement
 
-- The supplied training file has 4,500 labeled projects, 73 raw columns and a
-  strongly right-skewed target (median 6 hours). The competition's hidden set
-  contains 500 projects; the live score samples about 30% of that set.
-- The target is reviewer-approved hours, not directly measured coding time.
-  Most input columns are indirect project/repository metadata, so they are
-  imperfect proxies for the label.
-- The training target is capped at 140.7 hours. The high-hour tail is sparse,
-  and model predictions tend to shrink rare extremes toward the center.
-- In two grouped out-of-fold repeats, the largest error contributions came
-  from projects below 2 hours and projects above 20 hours. These groups
-  accounted for about 60% of total squared log error.
-- The original 678-row group holdout showed the same pattern: the model
-  overpredicted very small projects and underpredicted very large projects.
+The latest user-supplied screenshot (Ship #4, November 30) shows **0.7398 live
+RMSLE**. The target is 0.7267, so the remaining gap is 0.0131. The earlier
+0.7464 score has been superseded by 0.7398.
 
-## New finding: cohort generalization is a serious weakness
+## What the data shows
 
-A leave-one-cohort-out stress test trained without one entire `project_category`
-(or `primary_language`) and scored only that withheld cohort. This is
-intentionally harsher than normal random cross-validation, but it reveals
-how strongly the model relies on having examples from a project family.
+The supplied dataset has 4,500 labeled projects, a strongly right-skewed
+approved-hours target, and relatively few extreme-hour projects. The label is
+reviewer-approved hours, not a direct stopwatch measurement. The available
+features—commit counts, lines, source-file counts, languages, categories,
+README size, and demo status—are indirect proxies for the approved time.
 
-Selected one-seed results:
+Two grouped OOF repeats show two major error regions: very small projects are
+often overestimated, and projects above 20 hours are frequently underestimated.
+The high-hour tail is sparse, so tree ensembles naturally shrink many rare
+extreme predictions toward the center. Category and language leave-one-cohort-
+out stress tests also show that the model struggles when a project family is
+absent from training (especially small categories and rare languages).
 
-| Withheld cohort | Rows | RMSLE |
-|---|---:|---:|
-| project_category = game | 1,687 | 0.658 |
-| project_category = app | 961 | 0.743 |
-| project_category = website | 939 | 0.688 |
-| project_category = tool | 697 | 0.716 |
-| project_category = other | 83 | 0.872 |
-| primary_language = TypeScript | 411 | 0.805 |
-| primary_language = Astro | 35 | 1.004 |
-| primary_language = Swift | 33 | 0.943 |
-| primary_language = Dart | 21 | 0.904 |
+## Category-specialist findings
 
-These are leave-entire-cohort-out stress results, **not expected Kaggle/Haggle
-leaderboard scores** and not evidence that the hidden evaluation contains these
-exact cohort shifts. They demonstrate that the current signal is not fully
-portable to unseen project families, especially TypeScript and app-like
-projects.
+The category specialist helped local validation enough to remain in the
+production design. Its current blend weights are `game=0.20`, `app=0.10`,
+`tool=0.10`, and `website=0`. The two full-data grouped CV repeats improved
+pooled OOF RMSLE from 0.65318 to 0.65260 with that map.
 
-## Latest targeted improvement
+This round found that each specialist does not need identical target-encoding
+smoothing. Using alpha 1000 for game and tool, and 300 for app, improved two
+disjoint holdouts and a paired five-fold OOF comparison by small amounts. This
+is the latest local improvement, not yet reflected in Haggle's live score.
 
-The new category-specific specialist ensemble trains separate regressors for
-`game`, `app`, `website`, and `tool`, while retaining the global model as a
-fallback. A conservative 15% specialist blend improved all three local
-comparisons:
+Other tempting changes were rejected: Ridge stacking, category-language
+sub-experts, three-seed specialists, per-category tree-size changes, and extra
+category feature-cleaning did not survive the full validation checks.
 
-| Validation | Global | With specialists |
-|---|---:|---:|
-| 5-fold grouped OOF, seed 42 (integrated workers) | 0.651534 | 0.651243 |
-| Separate grouped OOF, seed 2027 | 0.654818 | 0.654173 |
-| Same 678-row group holdout | 0.6565 | 0.6555 |
+## Why 0.7398 differs from local scores
 
-The gain is modest (about 0.001 on the holdout). It is not enough to explain
-or close the entire 0.0197 gap between the user-reported public score 0.7464
-and the target 0.7267. The specialist helps only categories with enough
-training examples; smaller categories fall back to the global model.
+Local grouped CV and holdouts are mostly in the 0.62–0.66 range, while the live
+score is 0.7398. Plausible explanations are:
 
-## Why 0.7464 may differ from local validation
+1. **Small live evaluation:** only a subset of the hidden projects contributes
+to the live score, so a difficult mix can materially raise RMSLE.
+2. **Cohort shift:** category/language holdout stress tests show the model
+   relies on seeing similar project families during training.
+3. **Sparse high-hour labels:** the number of very long approved projects is
+   small, so the model has limited examples for learning the tail.
+4. **Noisy proxies:** repository metadata does not fully reveal the reviewer's
+   assessment of how many hours a project took.
+5. **Validation mismatch/model selection:** many candidate settings were
+   explored, so small local improvements need confirmation on disjoint data.
 
-A 150-row live evaluation has noticeable sampling variance. A 50,000-sample
-bootstrap of 150 rows from the independent local holdout gave a median RMSLE
-near 0.654, a 95th percentile near 0.740, and roughly 3.9% of samples at or
-above 0.7464. This is only a resampling diagnostic. It does not prove the
-hidden projects are sampled IID from the local holdout distribution.
+These are supported explanations, not a definitive diagnosis of the hidden
+150-project sample. We cannot know which hidden projects caused the current
+score without their labels.
 
-Plausible explanations for the score gap:
+## Next decisive measurement
 
-1. **Small live sample:** around 150 rows contribute to the live score, so
-   unusually difficult projects can materially move RMSLE.
-2. **Cohort shift:** leave-one-category/language-out stress scores show that
-   the model is vulnerable when the hidden mix differs from train/validation.
-3. **Sparse tails:** very-high-hour examples are rare, making large projects
-   difficult to estimate from coarse metadata.
-4. **Noisy proxy features:** the available project metadata does not directly
-   reveal reviewer-approved time. Some target uncertainty cannot be removed
-   by a different tree architecture alone.
-5. **Model-selection optimism:** many model/blend experiments have been tested
-   on overlapping training folds. Independent holdouts reduce but do not
-   eliminate this risk.
-
-## What we cannot know
-
-The hidden 500 labels and exact live 150-row sample are unavailable. We cannot
-calculate their error by cohort, prove which projects caused 0.7464, or promise
-that a local improvement will change the live score by the same amount. The
-correct next step is to ship the validated category-specialist change and
-measure the actual public evaluation, then compare with final leaderboard
-results when available.
+Ship the category-specific-alpha build and record its live RMSLE. A better
+local holdout score is encouraging but does not guarantee an identical live
+improvement. Preserve the current category weights unless a further change
+passes independent holdout and repeated grouped OOF checks.

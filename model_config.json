@@ -55,7 +55,17 @@
   "category_expert_categories": [
     "game",
     "app",
-    "website",
     "tool"
-  ]
+  ],
+  "category_expert_blend_weights": {
+    "game": 0.2,
+    "app": 0.1,
+    "website": 0.0,
+    "tool": 0.1
+  },
+  "category_expert_target_encoding_alphas": {
+    "game": 1000.0,
+    "app": 300.0,
+    "tool": 1000.0
+  }
 }

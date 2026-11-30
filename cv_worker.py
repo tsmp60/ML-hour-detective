@@ -34,8 +34,10 @@ from config import (
     DEFAULT_CLEAN_TREE_FEATURES,
     DEFAULT_USE_CATEGORY_EXPERTS,
     DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+    DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS,
     DEFAULT_CATEGORY_EXPERT_ITERATIONS,
     DEFAULT_CATEGORY_EXPERT_SEED,
+    DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
     DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
     DEFAULT_CATEGORY_EXPERT_CATEGORIES,
     RANDOM_SEED,
@@ -209,7 +211,10 @@ def main() -> None:
     # The specialist only predicts validation rows of its own category.
     # Other categories retain the global ensemble at aggregation time.
     category_pred = np.full(len(valid_idx), np.nan, dtype=float)
-    if DEFAULT_USE_CATEGORY_EXPERTS and DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT > 0:
+    if DEFAULT_USE_CATEGORY_EXPERTS and max(
+        DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS.values(),
+        default=DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+    ) > 0:
         if "project_category" not in x_train.columns or "project_category" not in x_valid.columns:
             raise RuntimeError("project_category is required for category-specialist validation.")
         train_category_values = x_train["project_category"].astype(str).to_numpy()
@@ -231,7 +236,9 @@ def main() -> None:
                 category_y_train,
                 category_x_valid,
                 category_groups,
-                alpha=DEFAULT_TARGET_ENCODING_ALPHA,
+                alpha=float(DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS.get(
+                    category_value, DEFAULT_TARGET_ENCODING_ALPHA
+                )),
                 include_pairs=True,
                 add_target=True,
                 add_frequency=False,
