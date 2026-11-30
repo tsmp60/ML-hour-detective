@@ -1,68 +1,84 @@
-# Hour Detective final model audit
+# Hour Detective — model audit
 
-## Deployed architecture
+## Main diagnosis
 
-The submission combines the previous validated 75/25 CatBoost-LightGBM blend
-with a small, fold-safe target-encoding feature set on LightGBM only.
+The submission pipeline was already structurally sound: it removed `project_id`
+and target-derived columns from model inputs, preserved test-row order, wrote
+the required two-column output, clipped predictions to the documented target
+cap, and ran within the prediction time budget. The important limitation was
+not an obvious file-format bug; it was the model's tendency to shrink
+predictions toward the middle of the target range.
 
-- CatBoost: 1,177 iterations, depth 6, original engineered features.
-- LightGBM: 3 seeds, 500 trees per seed, original features + 11 smoothed
-  target-mean features.
-- Blend: 75% LightGBM + 25% CatBoost in log-target space.
-- Target encoder: alpha 300, inner 5-fold StratifiedGroupKFold; duplicate
-  engineered feature groups remain together.
-- Test rows are encoded using statistics from the entire supplied training set.
+The supplied training data has 4,500 rows and a strongly right-skewed target.
+That makes a single global regressor compromise between many small-hour
+projects and a much smaller high-hour tail.
 
-## Why CatBoost remains
+## Changes made
 
-The latest user-reported baseline run measured pooled OOF RMSLE 0.65398 for the
-75/25 blend versus 0.65442 for LightGBM alone. The blend beat LightGBM in 11/15
-folds. The difference is small, but deleting CatBoost was not supported by the
-paired result.
+The existing CatBoost/LightGBM ensemble is retained as the base model. A
+three-expert LightGBM model was added:
 
-## Target-encoding evidence
+- a classifier estimates membership in `<10`, `10–<30`, and `>=30` hour groups;
+- one regressor is trained on each group and predicts continuous log-hours;
+- class probabilities weight the three expert predictions;
+- the final output is a 50/50 blend of this mixture and the original base model.
 
-The separate target-encoding screen used one LightGBM seed and identical 3 × 5
-grouped folds:
+The expert group labels are derived from training `hours_spent` only. They are
+auxiliary training labels, not features. `hours_bucket` remains excluded from
+all feature matrices. This avoids label leakage while giving the model a
+specialized path for low-, medium-, and high-hour projects.
 
-| Measure | Baseline | Alpha-300 target encoding |
-|---|---:|---:|
-| Mean fold RMSLE | 0.658669 | 0.658343 |
-| Fold SD | 0.019305 | 0.017979 |
-| Pooled OOF RMSLE | 0.653664 | 0.653259 |
-| Folds won | — | 10/15 |
+## Evidence
 
-This gain is small (0.000326 in mean fold RMSLE) and smaller than paired fold
-variation (paired delta SD 0.002277). The three repeat-level results were
-0.658229 → 0.656940, 0.661309 → 0.660893 and 0.657263 → 0.657885. Thus, two
-repeats improved and one worsened.
+### Five-fold grouped OOF
 
-**Important limitation:** this screening run used one LightGBM seed and is not
-a completed validation of the final three-seed LightGBM plus CatBoost blend.
-The package therefore does not claim a new full-production OOF score. `train.py`
-and `cv_worker.py` have been updated to validate the exact deployed architecture
-on 3 × 5 grouped folds. The new result should be recorded after that local run.
+| Model | Pooled OOF RMSLE |
+|---|---:|
+| Original CatBoost/LightGBM blend | 0.65430 |
+| Three-expert mixture alone | 0.65727 |
+| **Final 50/50 blend** | **0.65251** |
 
-## Runtime and submission safety
+The final blend improved on four of five folds. The fold-level results and
+exact validation details are in `VALIDATION_REPORT.md` and
+`validation_results.json`.
 
-- Haggle runs `python predict.py` with CPU only, no internet, and a 10-minute
-  maximum per evaluation run.
-- Local research (`python train.py`) is not the competition prediction command
-  and may take longer than 10 minutes.
-- `predict.py` limits numerical libraries to two threads and stops starting new
-  ensemble members at 540 seconds, leaving a 60-second buffer.
-- CatBoost and every LightGBM seed are independently guarded. If target encoding
-  fails, LightGBM falls back to the original features. If one model family
-  fails, the other can still predict; if all models fail, a deterministic
-  training-median fallback writes valid predictions.
-- The updated target-encoded predictor passed the local ship-check harness in
-  this build environment: 17.3 seconds and diagnostic holdout RMSLE 0.6610.
-  Re-run `python test_submission.py` on the submission computer because runtime
-  and package versions may differ. The holdout metric is not a Haggle score.
+### End-to-end holdout
 
-## Data integrity
+On the same 678-row group-aware holdout:
 
-Only the supplied `train.csv` is used. The project does not use external data,
-scraping, participant submissions or participant predictions. CSV artifacts
-are excluded from Git. Label-derived columns and identifiers are excluded from
-model features.
+| Predictor | RMSLE |
+|---|---:|
+| Previous full base ensemble | 0.66104 |
+| New 50/50 mixture blend | **0.65787** |
+
+The reduction was 0.00317 RMSLE. The final predictor passed all eight
+`test_submission.py` checks and ran in 27.1 seconds in the build environment.
+
+## Tests and safeguards
+
+- `project_id`, `hours_spent`, `log_hours`, and `hours_bucket` are excluded from
+  the feature matrix.
+- The model uses only fields from the supplied training data.
+- Exact duplicate feature rows are grouped in validation.
+- The mixture is wrapped in error handling. If it fails or the runtime guard
+  prevents fitting, the predictor keeps the original ensemble prediction.
+- The prediction script uses a 540-second internal guard, below the
+  competition's 10-minute maximum.
+
+## Limitations and next step
+
+The five-fold OOF evidence is one repeat (seed 42), not a completed 3 × 5
+repeated-CV experiment. The fold workers completed separately and their saved
+predictions were aggregated; the parent orchestration stalled in this build
+environment. The end-to-end holdout is an additional diagnostic, not a
+leaderboard score.
+
+The reported public score of 0.7507 is materially higher than these local
+validation results. This is a meaningful validation-distribution gap. Local
+scores must not be presented as an expected public score, and the target
+0.7267 cannot be guaranteed. The next evidence should come from a new Haggle
+ship and its public evaluation, followed by hidden/final evaluation.
+
+All experiments used only the supplied training data. No external data,
+scraping, project-owner lookups, competitor code, or competitor predictions
+were used.

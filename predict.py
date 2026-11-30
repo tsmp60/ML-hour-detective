@@ -32,6 +32,12 @@ from config import (
     DEFAULT_USE_TARGET_ENCODING,
     DEFAULT_TARGET_ENCODING_ALPHA,
     DEFAULT_TARGET_ENCODING_INNER_FOLDS,
+    DEFAULT_USE_BUCKET_MIXTURE,
+    DEFAULT_BUCKET_MIXTURE_WEIGHT,
+    DEFAULT_BUCKET_CLASSIFIER_ITERATIONS,
+    DEFAULT_BUCKET_EXPERT_ITERATIONS,
+    DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES,
+    DEFAULT_BUCKET_THRESHOLDS,
     ID_COLUMN,
     MAX_PREDICTION_SECONDS,
     MAX_TARGET_HOURS,
@@ -42,7 +48,13 @@ from config import (
 )
 from data_utils import load_training_data
 from features import make_train_test_features, to_lightgbm_categories
-from models import build_catboost, build_lightgbm, log_prediction_to_hours
+from models import (
+    build_bucket_classifier,
+    build_bucket_expert,
+    build_catboost,
+    build_lightgbm,
+    log_prediction_to_hours,
+)
 from target_encoding import add_fold_safe_encodings, make_group_ids
 
 
@@ -65,6 +77,12 @@ def _load_settings() -> dict:
         "use_target_encoding": DEFAULT_USE_TARGET_ENCODING,
         "target_encoding_alpha": DEFAULT_TARGET_ENCODING_ALPHA,
         "target_encoding_inner_folds": DEFAULT_TARGET_ENCODING_INNER_FOLDS,
+        "use_bucket_mixture": DEFAULT_USE_BUCKET_MIXTURE,
+        "bucket_mixture_weight": DEFAULT_BUCKET_MIXTURE_WEIGHT,
+        "bucket_classifier_iterations": DEFAULT_BUCKET_CLASSIFIER_ITERATIONS,
+        "bucket_expert_iterations": list(DEFAULT_BUCKET_EXPERT_ITERATIONS),
+        "bucket_expert_min_child_samples": list(DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES),
+        "bucket_thresholds": list(DEFAULT_BUCKET_THRESHOLDS),
     }
     if not path.is_file():
         return defaults
@@ -115,6 +133,37 @@ def _load_settings() -> dict:
     inner_folds = defaults.get("target_encoding_inner_folds")
     if isinstance(inner_folds, bool) or not isinstance(inner_folds, int) or inner_folds < 2 or inner_folds > 10:
         raise ValueError("model_config.json target_encoding_inner_folds must be an integer from 2 to 10.")
+
+    use_bucket_mixture = defaults.get("use_bucket_mixture")
+    if not isinstance(use_bucket_mixture, bool):
+        raise ValueError("model_config.json use_bucket_mixture must be true or false.")
+    bucket_weight = defaults.get("bucket_mixture_weight")
+    if (
+        isinstance(bucket_weight, bool)
+        or not isinstance(bucket_weight, (int, float))
+        or not np.isfinite(bucket_weight)
+        or not 0.0 <= float(bucket_weight) <= 1.0
+    ):
+        raise ValueError("model_config.json bucket_mixture_weight must be between 0 and 1.")
+    defaults["bucket_mixture_weight"] = float(bucket_weight)
+    bucket_iterations = defaults.get("bucket_classifier_iterations")
+    if isinstance(bucket_iterations, bool) or not isinstance(bucket_iterations, int) or bucket_iterations <= 0:
+        raise ValueError("model_config.json bucket_classifier_iterations must be a positive integer.")
+    for key in ("bucket_expert_iterations", "bucket_expert_min_child_samples"):
+        values = defaults.get(key)
+        if not isinstance(values, list) or len(values) != 3 or any(
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            for value in values
+        ):
+            raise ValueError(f"model_config.json {key} must contain three positive integers.")
+    thresholds = defaults.get("bucket_thresholds")
+    if not isinstance(thresholds, list) or len(thresholds) != 2 or any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not np.isfinite(value)
+        for value in thresholds
+    ) or not (0 < float(thresholds[0]) < float(thresholds[1])):
+        raise ValueError("model_config.json bucket_thresholds must be two increasing positive numbers.")
 
     cap = defaults.get("target_cap_hours")
     if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not np.isfinite(cap) or cap <= 0:
@@ -283,6 +332,74 @@ def main() -> None:
         # Last-resort deterministic fallback, still valid under the metric.
         print("Warning: no boosting model was available; using training median.", file=sys.stderr)
         blended_log = np.full(len(test_frame), float(np.median(target_log)), dtype=float)
+
+    # The three-expert model learns separate regressors for low-, medium-, and
+    # high-hour projects. `hours_bucket` is never a feature: the routing labels
+    # are derived from hours_spent in the training partition only.
+    if settings["use_bucket_mixture"] and settings["bucket_mixture_weight"] > 0 and _time_guard(
+        started, "three-expert bucket mixture"
+    ):
+        try:
+            bucket_train, bucket_test = to_lightgbm_categories(
+                x_train, x_test, categorical_columns
+            )
+            thresholds = np.asarray(settings["bucket_thresholds"], dtype=float)
+            bucket_labels = np.digitize(target_hours, thresholds).astype("int8")
+            if not np.array_equal(np.unique(bucket_labels), np.asarray([0, 1, 2])):
+                raise RuntimeError("The training data does not contain all three hour ranges.")
+
+            classifier = build_bucket_classifier(
+                int(settings["bucket_classifier_iterations"]), RANDOM_SEED
+            )
+            if not _time_guard(started, "bucket classifier fit"):
+                raise TimeoutError("Not enough time to train the bucket classifier.")
+            classifier.fit(bucket_train, bucket_labels, categorical_feature=categorical_columns)
+            class_probabilities = classifier.predict_proba(bucket_test)
+            classifier_classes = np.asarray(classifier.classes_, dtype=int)
+            del classifier
+            gc.collect()
+
+            expert_predictions = np.zeros((len(test_frame), 3), dtype=float)
+            for class_id in range(3):
+                row_indices = np.flatnonzero(bucket_labels == class_id)
+                if len(row_indices) < 20:
+                    raise RuntimeError(f"Hour range {class_id} has too few training rows.")
+                if not _time_guard(started, f"bucket expert {class_id} fit"):
+                    raise TimeoutError(f"Not enough time to train bucket expert {class_id}.")
+                expert = build_bucket_expert(
+                    int(settings["bucket_expert_iterations"][class_id]),
+                    RANDOM_SEED,
+                    int(settings["bucket_expert_min_child_samples"][class_id]),
+                )
+                expert.fit(
+                    bucket_train.iloc[row_indices],
+                    target_log[row_indices],
+                    categorical_feature=categorical_columns,
+                )
+                expert_predictions[:, class_id] = np.clip(
+                    expert.predict(bucket_test), 0.0, cap_log
+                )
+                del expert
+                gc.collect()
+
+            ordered_probabilities = np.zeros((len(test_frame), 3), dtype=float)
+            for probability_column, class_id in enumerate(classifier_classes):
+                ordered_probabilities[:, class_id] = class_probabilities[:, probability_column]
+            mixture_log = np.sum(ordered_probabilities * expert_predictions, axis=1)
+            bucket_weight = float(settings["bucket_mixture_weight"])
+            blended_log = (1.0 - bucket_weight) * blended_log + bucket_weight * mixture_log
+            print(
+                f"Three-expert mixture: PASS (blend weight {bucket_weight:.2f})",
+                flush=True,
+            )
+            del bucket_train, bucket_test, classifier_classes, class_probabilities
+            del expert_predictions, ordered_probabilities, mixture_log
+            gc.collect()
+        except Exception as exc:
+            print(
+                f"Warning: three-expert mixture failed; using base ensemble: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
 
     predictions = np.clip(log_prediction_to_hours(blended_log), 0.0, target_cap)
     if len(predictions) != len(test_frame):

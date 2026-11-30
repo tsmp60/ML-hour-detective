@@ -19,10 +19,27 @@
   "target_cap_hours": 140.7,
   "target_transform": "log1p",
   "validation_folds": 5,
-  "validation_method": "3x5_repeated_stratified_group_cv_exact_duplicate_groups",
-  "validation_repeats": 3,
+  "validation_method": "one_repeat_stratified_group_cv_exact_duplicate_feature_groups_seed_42",
+  "validation_repeats": 1,
   "use_target_encoding": true,
   "target_encoding_alpha": 300.0,
   "target_encoding_inner_folds": 5,
-  "target_encoding_method": "inner_stratified_group_oof_smoothed_target_mean"
+  "target_encoding_method": "inner_stratified_group_oof_smoothed_target_mean",
+  "use_bucket_mixture": true,
+  "bucket_mixture_weight": 0.5,
+  "bucket_classifier_iterations": 350,
+  "bucket_expert_iterations": [
+    450,
+    400,
+    350
+  ],
+  "bucket_expert_min_child_samples": [
+    35,
+    20,
+    10
+  ],
+  "bucket_thresholds": [
+    10.0,
+    30.0
+  ]
 }

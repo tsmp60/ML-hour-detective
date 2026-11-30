@@ -11,6 +11,7 @@ from typing import Iterable
 import numpy as np
 
 from config import (
+    DEFAULT_BUCKET_CLASSIFIER_ITERATIONS,
     DEFAULT_LIGHTGBM_LEARNING_RATE,
     DEFAULT_LIGHTGBM_MAX_BIN,
     DEFAULT_LIGHTGBM_MIN_CHILD_SAMPLES,
@@ -69,6 +70,72 @@ def build_lightgbm(
         reg_lambda=float(reg_lambda),
         reg_alpha=float(reg_alpha),
         max_bin=max(31, int(max_bin)),
+        random_state=seed,
+        bagging_seed=seed,
+        feature_fraction_seed=seed,
+        data_random_seed=seed,
+        deterministic=True,
+        force_col_wise=True,
+        n_jobs=max(1, int(MAX_THREADS)),
+        verbosity=-1,
+    )
+
+
+def build_bucket_classifier(
+    iterations: int = DEFAULT_BUCKET_CLASSIFIER_ITERATIONS,
+    seed: int = 42,
+):
+    """Create the LightGBM classifier that routes rows to hour-range experts."""
+    from lightgbm import LGBMClassifier
+
+    seed = int(seed)
+    return LGBMClassifier(
+        objective="multiclass",
+        num_class=3,
+        n_estimators=max(100, int(iterations)),
+        learning_rate=0.03,
+        num_leaves=15,
+        max_depth=-1,
+        min_child_samples=25,
+        subsample=0.85,
+        subsample_freq=1,
+        colsample_bytree=0.85,
+        reg_lambda=5.0,
+        reg_alpha=0.2,
+        max_bin=127,
+        random_state=seed,
+        bagging_seed=seed,
+        feature_fraction_seed=seed,
+        data_random_seed=seed,
+        deterministic=True,
+        force_col_wise=True,
+        n_jobs=max(1, int(MAX_THREADS)),
+        verbosity=-1,
+    )
+
+
+def build_bucket_expert(
+    iterations: int,
+    seed: int = 42,
+    min_child_samples: int = 25,
+):
+    """Create a regularized LightGBM regressor for one target-hour bucket."""
+    from lightgbm import LGBMRegressor
+
+    seed = int(seed)
+    return LGBMRegressor(
+        objective="regression",
+        n_estimators=max(100, int(iterations)),
+        learning_rate=0.025,
+        num_leaves=15,
+        max_depth=-1,
+        min_child_samples=max(5, int(min_child_samples)),
+        subsample=0.85,
+        subsample_freq=1,
+        colsample_bytree=0.85,
+        reg_lambda=5.0,
+        reg_alpha=0.2,
+        max_bin=127,
         random_state=seed,
         bagging_seed=seed,
         feature_fraction_seed=seed,

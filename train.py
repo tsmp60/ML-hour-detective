@@ -31,6 +31,12 @@ from config import (
     DEFAULT_TARGET_ENCODING_ALPHA,
     DEFAULT_TARGET_ENCODING_INNER_FOLDS,
     DEFAULT_USE_TARGET_ENCODING,
+    DEFAULT_USE_BUCKET_MIXTURE,
+    DEFAULT_BUCKET_MIXTURE_WEIGHT,
+    DEFAULT_BUCKET_CLASSIFIER_ITERATIONS,
+    DEFAULT_BUCKET_EXPERT_ITERATIONS,
+    DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES,
+    DEFAULT_BUCKET_THRESHOLDS,
     ID_COLUMN,
     MAX_TARGET_HOURS,
     RANDOM_SEED,
@@ -96,7 +102,9 @@ def _write_validation_report(results: dict, path: Path) -> None:
         f"- Repeat {fold['repeat']}, fold {fold['fold']}: "
         f"CatBoost {fold['catboost_rmsle']:.5f}; "
         f"three-seed LightGBM {fold['lightgbm_rmsle']:.5f}; "
-        f"blend {fold['ensemble_rmsle']:.5f}"
+        f"bucket mixture {fold['bucket_rmsle']:.5f}; "
+        f"base blend {fold['base_ensemble_rmsle']:.5f}; "
+        f"final blend {fold['ensemble_rmsle']:.5f}"
         for fold in results["folds"]
     )
     report = f"""# ML — Hour Detective validation report
@@ -105,10 +113,13 @@ def _write_validation_report(results: dict, path: Path) -> None:
 
 - **Blended OOF RMSLE:** {results['ensemble_rmsle']:.5f}
 - **Blended fold mean ± sample SD:** {results['fold_mean']:.5f} ± {results['fold_sd']:.5f}
+- **Three-expert mixture OOF RMSLE:** {results['bucket_rmsle']:.5f}
+- **Original CatBoost/LightGBM blend OOF RMSLE:** {results['base_ensemble_rmsle']:.5f}
 - **LightGBM OOF RMSLE:** {results['lightgbm_rmsle']:.5f}
 - **CatBoost OOF RMSLE:** {results['catboost_rmsle']:.5f}
 - **Median baseline RMSLE:** {results['baseline_rmsle']:.5f}
 - **Deployed blend weight:** CatBoost {results['catboost_weight']:.3f}; LightGBM {results['lightgbm_weight']:.3f}
+- **Three-expert blend weight:** {results['bucket_mixture_weight']:.3f}
 - **Validation repetitions:** {results['repeats']} × {CV_FOLDS}-fold grouped CV
 
 Lower RMSLE is better. These are local cross-validation results, not a Haggle
@@ -122,9 +133,13 @@ are paired because all models use the same splits within each repetition.
 - Fixed iteration counts; no scored fold is used for early stopping.
 - The same three LightGBM seeds are averaged in every fold.
 - CatBoost and LightGBM receive the same training and validation rows.
-- The fixed 0.25 CatBoost / 0.75 LightGBM blend is used in both validation and
-  `predict.py`. LightGBM also receives 11 inner-fold, group-safe smoothed
-  target-mean features; CatBoost retains the original feature matrix.
+- The base model uses the fixed 0.25 CatBoost / 0.75 LightGBM blend. The final
+  prediction blends that base model with a three-expert LightGBM mixture.
+- The classifier routes projects into `<10`, `10–<30`, and `>=30` hour ranges;
+  each expert predicts continuous `log1p(hours_spent)`. The classifier uses
+  training labels derived from `hours_spent`; `hours_bucket` is never a feature.
+- LightGBM also receives 11 inner-fold, group-safe smoothed target-mean
+  features; CatBoost and the three experts retain the original feature matrix.
 - The target is `log1p(hours_spent)`, which matches RMSLE for non-negative values.
 - Identifier and target-derived columns are excluded from model inputs.
 
@@ -136,6 +151,8 @@ are paired because all models use the same splits within each repetition.
 
 - CatBoost handles categorical project metadata and non-linear interactions.
 - LightGBM is the main model; three deterministic runs are averaged.
+- The three-expert mixture specializes on low-, medium-, and high-hour projects;
+  classifier probabilities combine the experts instead of making a hard route.
 - Engineered numeric ratios and author-history ordinal features remain enabled.
 - Predictions are clipped to the documented 140.7-hour target cap.
 - `predict.py` retrains from the supplied `train.csv` and does not need internet
@@ -155,7 +172,7 @@ predictions are used.
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train the ML Hour Detective baseline.")
+    parser = argparse.ArgumentParser(description="Train and validate the ML Hour Detective ensemble.")
     parser.add_argument("--details", action="store_true", help="show fold-level diagnostics")
     parser.add_argument("--repeats", type=int, default=3, help="number of 5-fold grouped CV repetitions")
     args = parser.parse_args()
@@ -190,9 +207,11 @@ def main() -> None:
         features, _ = make_features(train_frame)
         cat_sum = np.zeros(len(train_frame), dtype=float)
         lgb_sum = np.zeros(len(train_frame), dtype=float)
+        bucket_sum = np.zeros(len(train_frame), dtype=float)
         pred_count = np.zeros(len(train_frame), dtype=np.int16)
         cat_importances: list[np.ndarray] = []
         lgb_importances: list[np.ndarray] = []
+        bucket_importances: list[np.ndarray] = []
         folds: list[dict] = []
 
         for repeat_index, fold, out in worker_outputs:
@@ -201,16 +220,27 @@ def main() -> None:
                 y_valid = data["y_valid"].astype(float)
                 cat_pred = data["cat_pred"].astype(float)
                 lgb_pred = data["lgb_pred"].astype(float)
+                bucket_pred = data["bucket_pred"].astype(float)
                 cat_importances.append(data["cat_importance"].astype(float))
                 lgb_importances.append(data["lgb_importance"].astype(float))
+                bucket_importances.append(data["bucket_importance"].astype(float))
                 cat_feature_names = data["cat_feature_names"].astype(str)
                 lgb_feature_names = data["lgb_feature_names"].astype(str)
+                bucket_feature_names = data["bucket_feature_names"].astype(str)
             if not np.allclose(y_valid, target_log[valid_idx], atol=1e-6):
                 raise RuntimeError("Worker validation targets do not match the parent dataset.")
             cat_sum[valid_idx] += cat_pred
             lgb_sum[valid_idx] += lgb_pred
+            bucket_sum[valid_idx] += bucket_pred
             pred_count[valid_idx] += 1
-            ensemble_pred = DEFAULT_CATBOOST_WEIGHT * cat_pred + DEFAULT_LIGHTGBM_WEIGHT * lgb_pred
+            base_ensemble_pred = (
+                DEFAULT_CATBOOST_WEIGHT * cat_pred
+                + DEFAULT_LIGHTGBM_WEIGHT * lgb_pred
+            )
+            ensemble_pred = (
+                (1.0 - DEFAULT_BUCKET_MIXTURE_WEIGHT) * base_ensemble_pred
+                + DEFAULT_BUCKET_MIXTURE_WEIGHT * bucket_pred
+            )
             folds.append(
                 {
                     "repeat": repeat_index + 1,
@@ -218,6 +248,8 @@ def main() -> None:
                     "rows": int(len(valid_idx)),
                     "catboost_rmsle": _rmsle_from_log(np, y_valid, cat_pred),
                     "lightgbm_rmsle": _rmsle_from_log(np, y_valid, lgb_pred),
+                    "bucket_rmsle": _rmsle_from_log(np, y_valid, bucket_pred),
+                    "base_ensemble_rmsle": _rmsle_from_log(np, y_valid, base_ensemble_pred),
                     "ensemble_rmsle": _rmsle_from_log(np, y_valid, ensemble_pred),
                 }
             )
@@ -226,7 +258,12 @@ def main() -> None:
         raise RuntimeError("Every row must receive exactly one OOF prediction per repeat.")
     oof_cat = cat_sum / pred_count
     oof_lgb = lgb_sum / pred_count
-    blended_oof = DEFAULT_CATBOOST_WEIGHT * oof_cat + DEFAULT_LIGHTGBM_WEIGHT * oof_lgb
+    oof_bucket = bucket_sum / pred_count
+    base_blended_oof = DEFAULT_CATBOOST_WEIGHT * oof_cat + DEFAULT_LIGHTGBM_WEIGHT * oof_lgb
+    blended_oof = (
+        (1.0 - DEFAULT_BUCKET_MIXTURE_WEIGHT) * base_blended_oof
+        + DEFAULT_BUCKET_MIXTURE_WEIGHT * oof_bucket
+    )
     global_median = np.log1p(np.median(target_hours))
     baseline_score = float(np.sqrt(np.mean(np.square(target_log - global_median))))
     fold_scores = np.asarray([f["ensemble_rmsle"] for f in folds], dtype=float)
@@ -241,14 +278,21 @@ def main() -> None:
         "baseline_rmsle": baseline_score,
         "catboost_rmsle": _rmsle_from_log(np, target_log, oof_cat),
         "lightgbm_rmsle": _rmsle_from_log(np, target_log, oof_lgb),
+        "bucket_rmsle": _rmsle_from_log(np, target_log, oof_bucket),
+        "base_ensemble_rmsle": _rmsle_from_log(np, target_log, base_blended_oof),
         "ensemble_rmsle": _rmsle_from_log(np, target_log, blended_oof),
         "fold_mean": float(np.mean(fold_scores)),
         "fold_sd": float(np.std(fold_scores, ddof=1)) if len(fold_scores) > 1 else 0.0,
         "catboost_weight": float(DEFAULT_CATBOOST_WEIGHT),
         "lightgbm_weight": float(DEFAULT_LIGHTGBM_WEIGHT),
+        "bucket_mixture_weight": float(DEFAULT_BUCKET_MIXTURE_WEIGHT),
         "catboost_iterations": int(DEFAULT_CATBOOST_ITERATIONS),
         "lightgbm_iterations": int(DEFAULT_LIGHTGBM_ITERATIONS),
         "lightgbm_seeds": [int(seed) for seed in DEFAULT_LIGHTGBM_SEEDS],
+        "bucket_classifier_iterations": int(DEFAULT_BUCKET_CLASSIFIER_ITERATIONS),
+        "bucket_expert_iterations": [int(value) for value in DEFAULT_BUCKET_EXPERT_ITERATIONS],
+        "bucket_expert_min_child_samples": [int(value) for value in DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES],
+        "bucket_thresholds": [float(value) for value in DEFAULT_BUCKET_THRESHOLDS],
         "folds": folds,
     }
 
@@ -274,30 +318,49 @@ def main() -> None:
         "use_target_encoding": bool(DEFAULT_USE_TARGET_ENCODING),
         "target_encoding_alpha": float(DEFAULT_TARGET_ENCODING_ALPHA),
         "target_encoding_inner_folds": int(DEFAULT_TARGET_ENCODING_INNER_FOLDS),
+        "use_bucket_mixture": bool(DEFAULT_USE_BUCKET_MIXTURE),
+        "bucket_mixture_weight": float(DEFAULT_BUCKET_MIXTURE_WEIGHT),
+        "bucket_classifier_iterations": int(DEFAULT_BUCKET_CLASSIFIER_ITERATIONS),
+        "bucket_expert_iterations": [int(value) for value in DEFAULT_BUCKET_EXPERT_ITERATIONS],
+        "bucket_expert_min_child_samples": [int(value) for value in DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES],
+        "bucket_thresholds": [float(value) for value in DEFAULT_BUCKET_THRESHOLDS],
     }
     (ROOT / "model_config.json").write_text(json.dumps(model_config, indent=2) + "\n", encoding="utf-8")
     (ROOT / "validation_results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
-    # CatBoost uses base features; LightGBM additionally uses the 11
-    # inner-fold target-mean features. Align importances by feature name.
+    # CatBoost and bucket experts use base features; LightGBM additionally
+    # uses 11 inner-fold target-mean features. Align importances by name.
     if not np.array_equal(cat_feature_names, features.columns.astype(str).to_numpy()):
         raise RuntimeError("CatBoost feature names changed between validation workers.")
-    all_feature_names = list(dict.fromkeys(cat_feature_names.tolist() + lgb_feature_names.tolist()))
+    if not np.array_equal(bucket_feature_names, cat_feature_names):
+        raise RuntimeError("Bucket expert feature names changed between validation workers.")
+    all_feature_names = list(dict.fromkeys(
+        cat_feature_names.tolist() + lgb_feature_names.tolist() + bucket_feature_names.tolist()
+    ))
     cat_imp_raw = np.mean(np.vstack(cat_importances), axis=0)
     lgb_imp_raw = np.mean(np.vstack(lgb_importances), axis=0)
+    bucket_imp_raw = np.mean(np.vstack(bucket_importances), axis=0)
     cat_imp_map = dict(zip(cat_feature_names.tolist(), cat_imp_raw.tolist()))
     lgb_imp_map = dict(zip(lgb_feature_names.tolist(), lgb_imp_raw.tolist()))
+    bucket_imp_map = dict(zip(bucket_feature_names.tolist(), bucket_imp_raw.tolist()))
     feature_names = np.asarray(all_feature_names, dtype=str)
     cat_imp = np.asarray([cat_imp_map.get(name, 0.0) for name in all_feature_names], dtype=float)
     lgb_imp = np.asarray([lgb_imp_map.get(name, 0.0) for name in all_feature_names], dtype=float)
+    bucket_imp = np.asarray([bucket_imp_map.get(name, 0.0) for name in all_feature_names], dtype=float)
     cat_norm = cat_imp / max(float(cat_imp.sum()), 1e-12)
     lgb_norm = lgb_imp / max(float(lgb_imp.sum()), 1e-12)
+    bucket_norm = bucket_imp / max(float(bucket_imp.sum()), 1e-12)
     importance = pd.DataFrame(
         {
             "feature": feature_names,
             "catboost_importance": cat_imp,
             "lightgbm_importance": lgb_imp,
-            "combined_importance": DEFAULT_CATBOOST_WEIGHT * cat_norm + DEFAULT_LIGHTGBM_WEIGHT * lgb_norm,
+            "bucket_mixture_importance": bucket_imp,
+            "combined_importance": (
+                (1.0 - DEFAULT_BUCKET_MIXTURE_WEIGHT)
+                * (DEFAULT_CATBOOST_WEIGHT * cat_norm + DEFAULT_LIGHTGBM_WEIGHT * lgb_norm)
+                + DEFAULT_BUCKET_MIXTURE_WEIGHT * bucket_norm
+            ),
         }
     ).sort_values("combined_importance", ascending=False)
     importance.to_csv(ROOT / "feature_importance.csv", index=False)
@@ -307,6 +370,7 @@ def main() -> None:
             "actual_hours": target_hours,
             "catboost_predicted_hours": _log_prediction_to_hours(np, oof_cat),
             "lightgbm_predicted_hours": _log_prediction_to_hours(np, oof_lgb),
+            "bucket_mixture_predicted_hours": _log_prediction_to_hours(np, oof_bucket),
             "blended_oof_predicted_hours": _log_prediction_to_hours(np, blended_oof),
         }
     ).to_csv(ROOT / "oof_predictions.csv", index=False)
@@ -320,6 +384,8 @@ def main() -> None:
     print(f"  Grouped CV repetitions          {args.repeats} × {CV_FOLDS}")
     print(f"  CatBoost OOF RMSLE              {results['catboost_rmsle']:.5f}")
     print(f"  LightGBM OOF RMSLE              {results['lightgbm_rmsle']:.5f}")
+    print(f"  Bucket mixture OOF RMSLE        {results['bucket_rmsle']:.5f}")
+    print(f"  Base ensemble OOF RMSLE         {results['base_ensemble_rmsle']:.5f}")
     print(f"  Blended OOF RMSLE               {results['ensemble_rmsle']:.5f}")
     print(f"  Fold mean ± sample SD           {results['fold_mean']:.5f} ± {results['fold_sd']:.5f}")
     print(f"  Projects                        {results['rows']:,}")
@@ -334,6 +400,7 @@ def main() -> None:
                 f"  Repeat {fold['repeat']} fold {fold['fold']}: "
                 f"Cat={fold['catboost_rmsle']:.5f}, "
                 f"LGB={fold['lightgbm_rmsle']:.5f}, "
+                f"Bucket={fold['bucket_rmsle']:.5f}, "
                 f"Blend={fold['ensemble_rmsle']:.5f}"
             )
 

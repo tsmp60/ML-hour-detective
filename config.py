@@ -36,3 +36,13 @@ DEFAULT_LIGHTGBM_MAX_BIN = 127
 DEFAULT_USE_TARGET_ENCODING = True
 DEFAULT_TARGET_ENCODING_ALPHA = 300.0
 DEFAULT_TARGET_ENCODING_INNER_FOLDS = 5
+
+# A three-expert LightGBM mixture learns separate regressors for low-,
+# medium-, and high-hour projects. The classifier probabilities combine the
+# experts; this model is blended with the existing CatBoost/LightGBM ensemble.
+DEFAULT_USE_BUCKET_MIXTURE = True
+DEFAULT_BUCKET_MIXTURE_WEIGHT = 0.50
+DEFAULT_BUCKET_CLASSIFIER_ITERATIONS = 350
+DEFAULT_BUCKET_EXPERT_ITERATIONS = (450, 400, 350)
+DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES = (35, 20, 10)
+DEFAULT_BUCKET_THRESHOLDS = (10.0, 30.0)

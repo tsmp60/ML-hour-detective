@@ -1,55 +1,56 @@
-# Hour Detective validation report
+# ML — Hour Detective validation report
 
-## Previously completed production baseline
+## Measured results
 
-User-reported local run: 3 repeats × 5 StratifiedGroupKFold folds, exact duplicate
-feature rows grouped together.
+| Model | Pooled OOF RMSLE |
+|---|---:|
+| CatBoost alone | 0.66378 |
+| Three-seed LightGBM + target encoding | 0.65556 |
+| Three-expert mixture alone | 0.65727 |
+| Original 25% CatBoost / 75% LightGBM blend | 0.65430 |
+| **Final 50% base / 50% expert-mixture blend** | **0.65251** |
 
-| Model | Pooled OOF RMSLE | Fold mean ± sample SD |
-|---|---:|---:|
-| CatBoost | 0.66287 | 0.66571 ± 0.02192 |
-| Three-seed LightGBM | 0.65442 | 0.65855 ± 0.01815 |
-| 75/25 blend | **0.65398** | **0.65713 ± 0.01912** |
+The new blend improves pooled OOF RMSLE by **0.00178** over the original base ensemble.
 
-The blend won 11/15 paired folds against LightGBM alone. The user's local
-baseline `python test_submission.py` passed all listed checks, measured 27.3
-seconds, and produced a diagnostic holdout RMSLE of 0.6686.
+- Final blend fold mean ± sample SD: **0.65226 ± 0.02018**
+- Original blend fold mean ± sample SD: 0.65406 ± 0.01961
+- The final blend improved on **4 of 5** folds.
+- Validation uses one `StratifiedGroupKFold` split seed (42), with exact duplicate engineered-feature rows kept together.
 
-## Target-encoding screen
+### Fold-level scores
 
-An isolated one-seed LightGBM experiment on the same 3 × 5 grouped folds gave:
+| Fold | CatBoost | Three-seed LightGBM | Expert mixture | Original blend | Final blend |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0.64872 | 0.63147 | 0.62853 | 0.63226 | 0.62697 |
+| 2 | 0.68545 | 0.68717 | 0.68416 | 0.68361 | 0.68084 |
+| 3 | 0.65318 | 0.64641 | 0.65489 | 0.64432 | 0.64619 |
+| 4 | 0.66215 | 0.64794 | 0.64932 | 0.64823 | 0.64553 |
+| 5 | 0.66878 | 0.66345 | 0.66815 | 0.66188 | 0.66180 |
 
-| Measure | Baseline | Alpha-300 target means |
-|---|---:|---:|
-| Mean fold RMSLE | 0.658669 | **0.658343** |
-| Fold SD | 0.019305 | **0.017979** |
-| Pooled OOF RMSLE | 0.653664 | **0.653259** |
-| Paired wins | — | 10/15 |
+## Separate end-to-end holdout
 
-Paired mean fold improvement was 0.000326 with paired-difference SD 0.002277.
-The improvement is small, and one of the three repeat-level results worsened.
-This was a one-seed screen, not a full evaluation of the final production
-blend.
+The exact `test_submission.py` group-aware 15% split contains 678 held-out projects. Running the full production predictor on that split gave:
 
-## Current package status
+| Predictor | RMSLE |
+|---|---:|
+| Original CatBoost + three-seed LightGBM | 0.66104 |
+| New 50/50 blend with three-expert mixture | **0.65787** |
 
-The submitted `predict.py` now uses the same target-encoding method for
-LightGBM, and `cv_worker.py` has been updated so `python train.py --details`
-validates that same design. **No full three-seed-plus-CatBoost result for this
-updated architecture is claimed yet.** Run the commands below locally and use
-the new output as the final validation record:
+The improvement is **0.00317**. The new predictor completed in **27.1 seconds** in this environment and passed all eight checks in `test_submission.py`.
 
-```bash
-python train.py --details
-python test_submission.py
-```
+## Architecture
 
-The first command is development-time repeated CV and is not subject to
-Haggle's 10-minute prediction limit. The second command tests the exact Haggle
-entry point locally. The updated predictor passed the local submission harness in this build
-environment: all checks passed, runtime 17.3 seconds, diagnostic holdout RMSLE
-0.6610. Recheck on the submission computer because hardware and library versions
-may differ. The holdout RMSLE is not a Haggle leaderboard score.
+1. **Base ensemble:** 25% CatBoost (1,177 iterations) and 75% three-seed LightGBM (500 iterations each). LightGBM uses 11 fold-safe smoothed target means; CatBoost uses the original engineered features.
+2. **Three-expert model:** a LightGBM classifier estimates the probabilities of three hour ranges: `<10`, `10–<30`, and `>=30`. One continuous LightGBM regressor is fitted for each range.
+3. **Final blend:** 50% base ensemble and 50% probability-weighted expert prediction, all in `log1p(hours_spent)` space.
 
-Do not treat local CV as a leaderboard result. Do not select settings using the
-noisy live score.
+The expert classes are auxiliary training labels derived from `hours_spent`. Neither `hours_bucket` nor `hours_spent` is used as a feature. Project ID is also excluded from model inputs.
+
+## Important limitations
+
+- This is one complete five-fold grouped OOF run, not the previous planned 3 × 5 repeated-CV run. The parent `train.py` orchestration stalled in this execution environment; every fold worker completed when run separately, and all five saved folds were aggregated here.
+- The 15% holdout and OOF results are local validation diagnostics. They are not Haggle leaderboard scores.
+- Your reported public leaderboard RMSLE of 0.7507 is materially higher than these local results. That gap means the local validation split may not match the hidden/public test distribution. We cannot infer a 0.7267 public score from local CV.
+- The 50/50 mixture weight was selected from the five-fold OOF blend screen and confirmed on one group-aware holdout. It should be treated as a promising candidate, not an established optimum.
+
+All experiments used only Haggle's supplied training data. No external datasets, scraping, project-owner lookups, or competitor submissions were used.
