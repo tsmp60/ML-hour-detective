@@ -37,6 +37,17 @@ from config import (
     DEFAULT_BUCKET_EXPERT_ITERATIONS,
     DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES,
     DEFAULT_BUCKET_THRESHOLDS,
+    DEFAULT_USE_KNN_BLEND,
+    DEFAULT_KNN_BLEND_WEIGHT,
+    DEFAULT_KNN_NEIGHBORS,
+    DEFAULT_KNN_CATEGORY_SCALE,
+    DEFAULT_CLEAN_TREE_FEATURES,
+    DEFAULT_USE_CATEGORY_EXPERTS,
+    DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+    DEFAULT_CATEGORY_EXPERT_ITERATIONS,
+    DEFAULT_CATEGORY_EXPERT_SEED,
+    DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
+    DEFAULT_CATEGORY_EXPERT_CATEGORIES,
     ID_COLUMN,
     MAX_TARGET_HOURS,
     RANDOM_SEED,
@@ -104,6 +115,9 @@ def _write_validation_report(results: dict, path: Path) -> None:
         f"three-seed LightGBM {fold['lightgbm_rmsle']:.5f}; "
         f"bucket mixture {fold['bucket_rmsle']:.5f}; "
         f"base blend {fold['base_ensemble_rmsle']:.5f}; "
+        f"tree blend {fold['tree_ensemble_rmsle']:.5f}; "
+        f"KNN member {fold['knn_rmsle']:.5f}; "
+        f"category specialist {fold['category_coverage']} rows; "
         f"final blend {fold['ensemble_rmsle']:.5f}"
         for fold in results["folds"]
     )
@@ -115,6 +129,12 @@ def _write_validation_report(results: dict, path: Path) -> None:
 - **Blended fold mean ± sample SD:** {results['fold_mean']:.5f} ± {results['fold_sd']:.5f}
 - **Three-expert mixture OOF RMSLE:** {results['bucket_rmsle']:.5f}
 - **Original CatBoost/LightGBM blend OOF RMSLE:** {results['base_ensemble_rmsle']:.5f}
+- **Tree ensemble (base + bucket) OOF RMSLE:** {results['tree_ensemble_rmsle']:.5f}
+- **KNN member OOF RMSLE:** {results['knn_rmsle']:.5f}
+- **KNN blend weight:** {results['knn_blend_weight']:.3f}
+- **Category-specialist OOF RMSLE on covered rows:** {results['category_expert_rmsle']:.5f}
+- **Category-specialist coverage:** {results['category_expert_coverage']:,} / {results['rows']:,} rows
+- **Category-specialist blend weight:** {results['category_expert_blend_weight']:.3f}
 - **LightGBM OOF RMSLE:** {results['lightgbm_rmsle']:.5f}
 - **CatBoost OOF RMSLE:** {results['catboost_rmsle']:.5f}
 - **Median baseline RMSLE:** {results['baseline_rmsle']:.5f}
@@ -134,14 +154,27 @@ are paired because all models use the same splits within each repetition.
 - The same three LightGBM seeds are averaged in every fold.
 - CatBoost and LightGBM receive the same training and validation rows.
 - The base model uses the fixed 0.25 CatBoost / 0.75 LightGBM blend. The final
-  prediction blends that base model with a three-expert LightGBM mixture.
+  prediction blends that base model with a three-expert LightGBM mixture,
+  then adds a small 5% nearest-neighbour member, and applies a 15% category
+  specialist blend only to the four well-represented project categories.
+- A small KNN member uses 15 preselected numeric features plus downweighted
+  one-hot project categories, with robust scaling and distance weighting.
 - The classifier routes projects into `<10`, `10–<30`, and `>=30` hour ranges;
   each expert predicts continuous `log1p(hours_spent)`. The classifier uses
   training labels derived from `hours_spent`; `hours_bucket` is never a feature.
+- Four additional LightGBM specialists are trained only on `game`, `app`,
+  `website`, and `tool` training rows. Their predictions are blended at 15%
+  only for matching validation/test categories. Smaller or unseen categories
+  keep the global ensemble prediction. This setting passed two grouped CV
+  seeds and the separate holdout before integration.
 - LightGBM also receives 11 inner-fold, group-safe smoothed target-mean
   features; CatBoost and the three experts retain the original feature matrix.
 - The target is `log1p(hours_spent)`, which matches RMSLE for non-negative values.
 - Identifier and target-derived columns are excluded from model inputs.
+- Constant columns, exact duplicate columns, and redundant `__log1p` copies are
+  removed using training-fold rows only; the retained schema is applied unchanged
+  to validation/test rows. CatBoost and LightGBM are trained on the same cleaned
+  tree schema, while CatBoost retains native categorical features.
 
 ### Fold-level scores
 
@@ -180,6 +213,7 @@ def main() -> None:
         raise ValueError("--repeats must be between 1 and 3")
 
     started = time.perf_counter()
+    knn_blend_weight = DEFAULT_KNN_BLEND_WEIGHT if DEFAULT_USE_KNN_BLEND else 0.0
     worker_outputs: list[tuple[int, int, Path]] = []
     print("ML training started", flush=True)
     print(f"  Running {args.repeats} × {CV_FOLDS} isolated fold workers...", flush=True)
@@ -198,16 +232,28 @@ def main() -> None:
         import numpy as np
         import pandas as pd
         from data_utils import load_training_data
-        from features import make_features
+        from features import clean_tree_feature_schema, make_features
 
         train_frame, target_hours = load_training_data(ROOT / "train.csv")
         if (target_hours > MAX_TARGET_HOURS).any():
             raise ValueError(f"Training target exceeds the official {MAX_TARGET_HOURS}-hour cap.")
         target_log = np.log1p(target_hours)
-        features, _ = make_features(train_frame)
+        features, feature_categories = make_features(train_frame)
+        if DEFAULT_CLEAN_TREE_FEATURES:
+            features, _, feature_categories, dropped_tree_features = clean_tree_feature_schema(
+                features, None, feature_categories
+            )
+            print(
+                f"  Tree feature cleanup: {features.shape[1]} retained; "
+                f"{len(dropped_tree_features)} removed.",
+                flush=True,
+            )
         cat_sum = np.zeros(len(train_frame), dtype=float)
         lgb_sum = np.zeros(len(train_frame), dtype=float)
         bucket_sum = np.zeros(len(train_frame), dtype=float)
+        knn_sum = np.zeros(len(train_frame), dtype=float)
+        category_sum = np.zeros(len(train_frame), dtype=float)
+        category_count = np.zeros(len(train_frame), dtype=np.int16)
         pred_count = np.zeros(len(train_frame), dtype=np.int16)
         cat_importances: list[np.ndarray] = []
         lgb_importances: list[np.ndarray] = []
@@ -221,6 +267,8 @@ def main() -> None:
                 cat_pred = data["cat_pred"].astype(float)
                 lgb_pred = data["lgb_pred"].astype(float)
                 bucket_pred = data["bucket_pred"].astype(float)
+                knn_pred = data["knn_pred"].astype(float)
+                category_pred = data["category_pred"].astype(float)
                 cat_importances.append(data["cat_importance"].astype(float))
                 lgb_importances.append(data["lgb_importance"].astype(float))
                 bucket_importances.append(data["bucket_importance"].astype(float))
@@ -232,14 +280,32 @@ def main() -> None:
             cat_sum[valid_idx] += cat_pred
             lgb_sum[valid_idx] += lgb_pred
             bucket_sum[valid_idx] += bucket_pred
+            knn_sum[valid_idx] += knn_pred
             pred_count[valid_idx] += 1
+            category_mask = np.isfinite(category_pred)
+            category_sum[valid_idx[category_mask]] += category_pred[category_mask]
+            category_count[valid_idx[category_mask]] += 1
             base_ensemble_pred = (
                 DEFAULT_CATBOOST_WEIGHT * cat_pred
                 + DEFAULT_LIGHTGBM_WEIGHT * lgb_pred
             )
-            ensemble_pred = (
+            tree_ensemble_pred = (
                 (1.0 - DEFAULT_BUCKET_MIXTURE_WEIGHT) * base_ensemble_pred
                 + DEFAULT_BUCKET_MIXTURE_WEIGHT * bucket_pred
+            )
+            ensemble_pred = (
+                (1.0 - knn_blend_weight) * tree_ensemble_pred
+                + knn_blend_weight * knn_pred
+            )
+            category_blended_pred = ensemble_pred.copy()
+            category_weight = (
+                DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT
+                if DEFAULT_USE_CATEGORY_EXPERTS
+                else 0.0
+            )
+            category_blended_pred[category_mask] = (
+                (1.0 - category_weight) * ensemble_pred[category_mask]
+                + category_weight * category_pred[category_mask]
             )
             folds.append(
                 {
@@ -250,7 +316,11 @@ def main() -> None:
                     "lightgbm_rmsle": _rmsle_from_log(np, y_valid, lgb_pred),
                     "bucket_rmsle": _rmsle_from_log(np, y_valid, bucket_pred),
                     "base_ensemble_rmsle": _rmsle_from_log(np, y_valid, base_ensemble_pred),
-                    "ensemble_rmsle": _rmsle_from_log(np, y_valid, ensemble_pred),
+                    "tree_ensemble_rmsle": _rmsle_from_log(np, y_valid, tree_ensemble_pred),
+                    "knn_rmsle": _rmsle_from_log(np, y_valid, knn_pred),
+                    "category_coverage": int(category_mask.sum()),
+                    "ensemble_without_category_rmsle": _rmsle_from_log(np, y_valid, ensemble_pred),
+                    "ensemble_rmsle": _rmsle_from_log(np, y_valid, category_blended_pred),
                 }
             )
 
@@ -259,10 +329,29 @@ def main() -> None:
     oof_cat = cat_sum / pred_count
     oof_lgb = lgb_sum / pred_count
     oof_bucket = bucket_sum / pred_count
+    oof_knn = knn_sum / pred_count
     base_blended_oof = DEFAULT_CATBOOST_WEIGHT * oof_cat + DEFAULT_LIGHTGBM_WEIGHT * oof_lgb
-    blended_oof = (
+    tree_blended_oof = (
         (1.0 - DEFAULT_BUCKET_MIXTURE_WEIGHT) * base_blended_oof
         + DEFAULT_BUCKET_MIXTURE_WEIGHT * oof_bucket
+    )
+    global_blended_oof = (
+        (1.0 - knn_blend_weight) * tree_blended_oof
+        + knn_blend_weight * oof_knn
+    )
+    category_mask = category_count > 0
+    category_oof = np.full(len(train_frame), np.nan, dtype=float)
+    category_oof[category_mask] = category_sum[category_mask] / category_count[category_mask]
+    if DEFAULT_USE_CATEGORY_EXPERTS:
+        if np.any(category_count[category_mask] != args.repeats):
+            raise RuntimeError("Category-specialist predictions are missing from one or more CV repeats.")
+        category_weight = DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT
+    else:
+        category_weight = 0.0
+    blended_oof = global_blended_oof.copy()
+    blended_oof[category_mask] = (
+        (1.0 - category_weight) * global_blended_oof[category_mask]
+        + category_weight * category_oof[category_mask]
     )
     global_median = np.log1p(np.median(target_hours))
     baseline_score = float(np.sqrt(np.mean(np.square(target_log - global_median))))
@@ -270,6 +359,7 @@ def main() -> None:
     results = {
         "rows": int(len(train_frame)),
         "features": int(len(features.columns)),
+        "tree_feature_cleanup_enabled": bool(DEFAULT_CLEAN_TREE_FEATURES),
         "lightgbm_features": int(len(lgb_feature_names)),
         "target_encoding_enabled": bool(DEFAULT_USE_TARGET_ENCODING),
         "target_encoding_alpha": float(DEFAULT_TARGET_ENCODING_ALPHA),
@@ -280,6 +370,15 @@ def main() -> None:
         "lightgbm_rmsle": _rmsle_from_log(np, target_log, oof_lgb),
         "bucket_rmsle": _rmsle_from_log(np, target_log, oof_bucket),
         "base_ensemble_rmsle": _rmsle_from_log(np, target_log, base_blended_oof),
+        "tree_ensemble_rmsle": _rmsle_from_log(np, target_log, tree_blended_oof),
+        "knn_rmsle": _rmsle_from_log(np, target_log, oof_knn),
+        "knn_blend_weight": float(knn_blend_weight),
+        "category_expert_rmsle": (
+            _rmsle_from_log(np, target_log[category_mask], category_oof[category_mask])
+            if category_mask.any() else float("nan")
+        ),
+        "category_expert_coverage": int(category_mask.sum()),
+        "category_expert_blend_weight": float(category_weight),
         "ensemble_rmsle": _rmsle_from_log(np, target_log, blended_oof),
         "fold_mean": float(np.mean(fold_scores)),
         "fold_sd": float(np.std(fold_scores, ddof=1)) if len(fold_scores) > 1 else 0.0,
@@ -324,6 +423,17 @@ def main() -> None:
         "bucket_expert_iterations": [int(value) for value in DEFAULT_BUCKET_EXPERT_ITERATIONS],
         "bucket_expert_min_child_samples": [int(value) for value in DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES],
         "bucket_thresholds": [float(value) for value in DEFAULT_BUCKET_THRESHOLDS],
+        "use_knn_blend": bool(DEFAULT_USE_KNN_BLEND),
+        "knn_blend_weight": float(knn_blend_weight),
+        "knn_neighbors": int(DEFAULT_KNN_NEIGHBORS),
+        "knn_category_scale": float(DEFAULT_KNN_CATEGORY_SCALE),
+        "clean_tree_features": bool(DEFAULT_CLEAN_TREE_FEATURES),
+        "use_category_experts": bool(DEFAULT_USE_CATEGORY_EXPERTS),
+        "category_expert_blend_weight": float(DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT),
+        "category_expert_iterations": int(DEFAULT_CATEGORY_EXPERT_ITERATIONS),
+        "category_expert_seed": int(DEFAULT_CATEGORY_EXPERT_SEED),
+        "category_expert_min_train_rows": int(DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS),
+        "category_expert_categories": list(DEFAULT_CATEGORY_EXPERT_CATEGORIES),
     }
     (ROOT / "model_config.json").write_text(json.dumps(model_config, indent=2) + "\n", encoding="utf-8")
     (ROOT / "validation_results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
@@ -371,6 +481,10 @@ def main() -> None:
             "catboost_predicted_hours": _log_prediction_to_hours(np, oof_cat),
             "lightgbm_predicted_hours": _log_prediction_to_hours(np, oof_lgb),
             "bucket_mixture_predicted_hours": _log_prediction_to_hours(np, oof_bucket),
+            "knn_predicted_hours": _log_prediction_to_hours(np, oof_knn),
+            "tree_ensemble_predicted_hours": _log_prediction_to_hours(np, tree_blended_oof),
+            "global_blended_oof_predicted_hours": _log_prediction_to_hours(np, global_blended_oof),
+            "category_specialist_predicted_hours": _log_prediction_to_hours(np, category_oof),
             "blended_oof_predicted_hours": _log_prediction_to_hours(np, blended_oof),
         }
     ).to_csv(ROOT / "oof_predictions.csv", index=False)
@@ -386,7 +500,9 @@ def main() -> None:
     print(f"  LightGBM OOF RMSLE              {results['lightgbm_rmsle']:.5f}")
     print(f"  Bucket mixture OOF RMSLE        {results['bucket_rmsle']:.5f}")
     print(f"  Base ensemble OOF RMSLE         {results['base_ensemble_rmsle']:.5f}")
-    print(f"  Blended OOF RMSLE               {results['ensemble_rmsle']:.5f}")
+    print(f"  Tree ensemble OOF RMSLE         {results['tree_ensemble_rmsle']:.5f}")
+    print(f"  KNN member OOF RMSLE            {results['knn_rmsle']:.5f}")
+    print(f"  Final blended OOF RMSLE         {results['ensemble_rmsle']:.5f}")
     print(f"  Fold mean ± sample SD           {results['fold_mean']:.5f} ± {results['fold_sd']:.5f}")
     print(f"  Projects                        {results['rows']:,}")
     print(f"  LightGBM features                {results['lightgbm_features']}")

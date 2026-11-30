@@ -31,11 +31,19 @@ from config import (
     DEFAULT_BUCKET_EXPERT_ITERATIONS,
     DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES,
     DEFAULT_BUCKET_THRESHOLDS,
+    DEFAULT_CLEAN_TREE_FEATURES,
+    DEFAULT_USE_CATEGORY_EXPERTS,
+    DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+    DEFAULT_CATEGORY_EXPERT_ITERATIONS,
+    DEFAULT_CATEGORY_EXPERT_SEED,
+    DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
+    DEFAULT_CATEGORY_EXPERT_CATEGORIES,
     RANDOM_SEED,
     MAX_TARGET_HOURS,
 )
 from data_utils import load_training_data
 from features import make_features, clean_tree_feature_schema, to_lightgbm_categories
+from knn_model import KNN_NUMERIC_FEATURES, build_knn_preprocessor, build_knn_regressor
 from models import (
     build_bucket_classifier,
     build_bucket_expert,
@@ -51,7 +59,10 @@ def main() -> None:
     parser.add_argument("--repeat", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--model-seed", type=int, default=42)
-    parser.add_argument("--clean-features", action="store_true")
+    clean_group = parser.add_mutually_exclusive_group()
+    clean_group.add_argument("--clean-features", dest="clean_features", action="store_true")
+    clean_group.add_argument("--no-clean-features", dest="clean_features", action="store_false")
+    parser.set_defaults(clean_features=DEFAULT_CLEAN_TREE_FEATURES)
     parser.add_argument("--allow-duplicates", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -181,6 +192,71 @@ def main() -> None:
     bucket_pred = np.sum(ordered_probabilities * expert_predictions, axis=1)
     bucket_importance = np.mean(np.vstack(bucket_importances), axis=0)
 
+    # The KNN member uses the same fixed feature transform as predict.py.
+    missing_knn = [column for column in KNN_NUMERIC_FEATURES if column not in x_train.columns]
+    if missing_knn:
+        raise RuntimeError(f"KNN numeric features are missing from CV fold: {missing_knn}")
+    knn_preprocessor = build_knn_preprocessor(categorical, category_scale=0.35)
+    knn_train = knn_preprocessor.fit_transform(x_train)
+    knn_valid = knn_preprocessor.transform(x_valid)
+    knn_model = build_knn_regressor(min(8, len(x_train)))
+    knn_model.fit(knn_train, y_train)
+    knn_pred = np.clip(knn_model.predict(knn_valid), 0.0, cap_log)
+    del knn_preprocessor, knn_train, knn_valid, knn_model
+    gc.collect()
+
+    # One small LightGBM specialist per well-represented project category.
+    # The specialist only predicts validation rows of its own category.
+    # Other categories retain the global ensemble at aggregation time.
+    category_pred = np.full(len(valid_idx), np.nan, dtype=float)
+    if DEFAULT_USE_CATEGORY_EXPERTS and DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT > 0:
+        if "project_category" not in x_train.columns or "project_category" not in x_valid.columns:
+            raise RuntimeError("project_category is required for category-specialist validation.")
+        train_category_values = x_train["project_category"].astype(str).to_numpy()
+        valid_category_values = x_valid["project_category"].astype(str).to_numpy()
+        for category_value in DEFAULT_CATEGORY_EXPERT_CATEGORIES:
+            category_train_rows = np.flatnonzero(train_category_values == category_value)
+            category_valid_rows = np.flatnonzero(valid_category_values == category_value)
+            if (
+                len(category_valid_rows) == 0
+                or len(category_train_rows) < DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS
+            ):
+                continue
+            category_x_train = x_train.iloc[category_train_rows]
+            category_x_valid = x_valid.iloc[category_valid_rows]
+            category_y_train = y_train[category_train_rows]
+            category_groups = make_group_ids(category_x_train)
+            category_lgb_train, category_lgb_valid = add_fold_safe_encodings(
+                category_x_train,
+                category_y_train,
+                category_x_valid,
+                category_groups,
+                alpha=DEFAULT_TARGET_ENCODING_ALPHA,
+                include_pairs=True,
+                add_target=True,
+                add_frequency=False,
+                inner_splits=DEFAULT_TARGET_ENCODING_INNER_FOLDS,
+                random_state=RANDOM_SEED,
+            )
+            category_lgb_train, category_lgb_valid = to_lightgbm_categories(
+                category_lgb_train, category_lgb_valid, categorical
+            )
+            category_model = build_lightgbm(
+                DEFAULT_CATEGORY_EXPERT_ITERATIONS,
+                DEFAULT_CATEGORY_EXPERT_SEED,
+            )
+            category_model.fit(
+                category_lgb_train,
+                category_y_train,
+                categorical_feature=categorical,
+            )
+            category_pred[category_valid_rows] = np.clip(
+                category_model.predict(category_lgb_valid), 0.0, cap_log
+            )
+            del category_model, category_x_train, category_x_valid, category_y_train
+            del category_groups, category_lgb_train, category_lgb_valid
+            gc.collect()
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         args.output,
@@ -189,6 +265,8 @@ def main() -> None:
         cat_pred=cat_pred.astype(np.float32),
         lgb_pred=lgb_pred.astype(np.float32),
         bucket_pred=bucket_pred.astype(np.float32),
+        knn_pred=knn_pred.astype(np.float32),
+        category_pred=category_pred.astype(np.float32),
         cat_importance=cat_importance,
         lgb_importance=np.mean(np.vstack(lgb_importances), axis=0),
         bucket_importance=bucket_importance,

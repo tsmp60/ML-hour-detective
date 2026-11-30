@@ -1,34 +1,30 @@
-# Applying the revised Hour Detective model
+# Submission checklist — category-specialist build
 
-1. Back up your current project folder.
-2. Extract `ML-hour-detective-improved.zip` into your existing project folder
-   and allow it to overwrite the Python/configuration files. The archive does
-   not contain `.git`, `.venv`, `train.csv`, `test.csv`, or prediction CSVs, so
-   your Git history, environment, and competition data stay in place.
-3. Run:
+1. Back up your repository.
+2. Extract this package into your repository, replacing the updated source
+   files. Keep your existing `.git` folder.
+3. Keep `train.csv` and `test.csv` local; do not commit either file.
+4. Install the direct dependencies:
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+5. Verify the environment:
+
+   ```bash
+   python check_environment.py
+   ```
+
+6. Run the submission check:
 
    ```bash
    python test_submission.py
    ```
 
-   Confirm that all eight checks say `PASS`. In the build environment, the
-   revised predictor took 27.1 seconds and the group-aware holdout RMSLE was
-   0.6579. Your hardware and library versions may produce slightly different
-   results.
-4. Review the new `README.md` and `VALIDATION_REPORT.md`, commit the source
-   changes, and keep all CSV data files out of Git.
-5. Create a new Haggle ship from the updated repository. The actual GitHub
-   repository is not changed by this ZIP; you must commit and push the revised
-   files yourself before shipping.
+7. Commit and push the source files, then create a new Haggle ship.
 
-`python train.py --repeats 1 --details` is optional development validation.
-The included report contains one complete five-fold grouped OOF run. A full
-3 × 5 repeat was not completed in this build environment.
-
-## Model and score caution
-
-The final model blends the existing CatBoost/three-seed LightGBM ensemble with
-a probability-weighted three-expert model. The 50/50 blend improved pooled
-five-fold OOF RMSLE from 0.65430 to 0.65251 and improved the separate 678-row
-holdout from 0.66104 to 0.65787. These are local metrics, not Haggle public or
-final scores. They do not guarantee reaching 0.7267 on the leaderboard.
+The latest predictor test with category specialists enabled passed all 8
+checks in 24.9 seconds and scored 0.6555 on a local 678-row holdout. That is a
+local diagnostic, not a Haggle leaderboard score. The new specialist blend
+has not been submitted from this account and does not guarantee 0.7267.

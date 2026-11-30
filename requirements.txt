@@ -1,2 +1,9 @@
-# Haggle preinstalls numpy, pandas, scikit-learn, LightGBM and CatBoost.
-# No extra packages are required. Do not pin or replace runner versions.
+# Runtime dependencies for local installation.
+# Haggle preinstalls these libraries, but listing them here also makes local
+# setup reproducible with: python -m pip install -r requirements.txt
+numpy>=1.24
+pandas>=1.5
+scipy>=1.10
+scikit-learn>=1.2
+lightgbm>=4.0
+catboost>=1.2

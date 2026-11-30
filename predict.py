@@ -38,6 +38,17 @@ from config import (
     DEFAULT_BUCKET_EXPERT_ITERATIONS,
     DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES,
     DEFAULT_BUCKET_THRESHOLDS,
+    DEFAULT_USE_KNN_BLEND,
+    DEFAULT_KNN_BLEND_WEIGHT,
+    DEFAULT_KNN_NEIGHBORS,
+    DEFAULT_KNN_CATEGORY_SCALE,
+    DEFAULT_CLEAN_TREE_FEATURES,
+    DEFAULT_USE_CATEGORY_EXPERTS,
+    DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+    DEFAULT_CATEGORY_EXPERT_ITERATIONS,
+    DEFAULT_CATEGORY_EXPERT_SEED,
+    DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
+    DEFAULT_CATEGORY_EXPERT_CATEGORIES,
     ID_COLUMN,
     MAX_PREDICTION_SECONDS,
     MAX_TARGET_HOURS,
@@ -47,7 +58,8 @@ from config import (
     TARGET_DERIVED_COLUMNS,
 )
 from data_utils import load_training_data
-from features import make_train_test_features, to_lightgbm_categories
+from features import clean_tree_feature_schema, make_train_test_features, to_lightgbm_categories
+from knn_model import KNN_NUMERIC_FEATURES, build_knn_preprocessor, build_knn_regressor
 from models import (
     build_bucket_classifier,
     build_bucket_expert,
@@ -83,6 +95,17 @@ def _load_settings() -> dict:
         "bucket_expert_iterations": list(DEFAULT_BUCKET_EXPERT_ITERATIONS),
         "bucket_expert_min_child_samples": list(DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES),
         "bucket_thresholds": list(DEFAULT_BUCKET_THRESHOLDS),
+        "use_knn_blend": DEFAULT_USE_KNN_BLEND,
+        "knn_blend_weight": DEFAULT_KNN_BLEND_WEIGHT,
+        "knn_neighbors": DEFAULT_KNN_NEIGHBORS,
+        "knn_category_scale": DEFAULT_KNN_CATEGORY_SCALE,
+        "clean_tree_features": DEFAULT_CLEAN_TREE_FEATURES,
+        "use_category_experts": DEFAULT_USE_CATEGORY_EXPERTS,
+        "category_expert_blend_weight": DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT,
+        "category_expert_iterations": DEFAULT_CATEGORY_EXPERT_ITERATIONS,
+        "category_expert_seed": DEFAULT_CATEGORY_EXPERT_SEED,
+        "category_expert_min_train_rows": DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
+        "category_expert_categories": list(DEFAULT_CATEGORY_EXPERT_CATEGORIES),
     }
     if not path.is_file():
         return defaults
@@ -127,6 +150,9 @@ def _load_settings() -> dict:
     use_target_encoding = defaults.get("use_target_encoding")
     if not isinstance(use_target_encoding, bool):
         raise ValueError("model_config.json use_target_encoding must be true or false.")
+    clean_tree_features = defaults.get("clean_tree_features")
+    if not isinstance(clean_tree_features, bool):
+        raise ValueError("model_config.json clean_tree_features must be true or false.")
     alpha = defaults.get("target_encoding_alpha")
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not np.isfinite(alpha) or alpha <= 0:
         raise ValueError("model_config.json target_encoding_alpha must be a positive finite number.")
@@ -164,6 +190,56 @@ def _load_settings() -> dict:
         for value in thresholds
     ) or not (0 < float(thresholds[0]) < float(thresholds[1])):
         raise ValueError("model_config.json bucket_thresholds must be two increasing positive numbers.")
+
+    use_knn_blend = defaults.get("use_knn_blend")
+    if not isinstance(use_knn_blend, bool):
+        raise ValueError("model_config.json use_knn_blend must be true or false.")
+    knn_weight = defaults.get("knn_blend_weight")
+    if (
+        isinstance(knn_weight, bool)
+        or not isinstance(knn_weight, (int, float))
+        or not np.isfinite(knn_weight)
+        or not 0.0 <= float(knn_weight) <= 1.0
+    ):
+        raise ValueError("model_config.json knn_blend_weight must be between 0 and 1.")
+    defaults["knn_blend_weight"] = float(knn_weight)
+    knn_neighbors = defaults.get("knn_neighbors")
+    if isinstance(knn_neighbors, bool) or not isinstance(knn_neighbors, int) or knn_neighbors <= 0:
+        raise ValueError("model_config.json knn_neighbors must be a positive integer.")
+    knn_category_scale = defaults.get("knn_category_scale")
+    if (
+        isinstance(knn_category_scale, bool)
+        or not isinstance(knn_category_scale, (int, float))
+        or not np.isfinite(knn_category_scale)
+        or float(knn_category_scale) < 0.0
+    ):
+        raise ValueError("model_config.json knn_category_scale must be a non-negative finite number.")
+    defaults["knn_category_scale"] = float(knn_category_scale)
+
+    use_category_experts = defaults.get("use_category_experts")
+    if not isinstance(use_category_experts, bool):
+        raise ValueError("model_config.json use_category_experts must be true or false.")
+    category_weight = defaults.get("category_expert_blend_weight")
+    if (
+        isinstance(category_weight, bool)
+        or not isinstance(category_weight, (int, float))
+        or not np.isfinite(category_weight)
+        or not 0.0 <= float(category_weight) <= 1.0
+    ):
+        raise ValueError("model_config.json category_expert_blend_weight must be between 0 and 1.")
+    defaults["category_expert_blend_weight"] = float(category_weight)
+    for key in ("category_expert_iterations", "category_expert_min_train_rows"):
+        value = defaults.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"model_config.json {key!r} must be a positive integer.")
+    category_seed = defaults.get("category_expert_seed")
+    if isinstance(category_seed, bool) or not isinstance(category_seed, int):
+        raise ValueError("model_config.json category_expert_seed must be an integer.")
+    category_values = defaults.get("category_expert_categories")
+    if not isinstance(category_values, list) or not category_values or any(
+        not isinstance(value, str) or not value.strip() for value in category_values
+    ):
+        raise ValueError("model_config.json category_expert_categories must be a non-empty list of strings.")
 
     cap = defaults.get("target_cap_hours")
     if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not np.isfinite(cap) or cap <= 0:
@@ -216,7 +292,18 @@ def main() -> None:
             f"Missing: {missing_columns[:8]}; unexpected: {unexpected_columns[:8]}"
         )
 
+    settings = _load_settings()
     x_train, x_test, categorical_columns = make_train_test_features(train_frame, test_frame)
+    if settings["clean_tree_features"]:
+        raw_feature_count = x_train.shape[1]
+        x_train, x_test, categorical_columns, dropped_features = clean_tree_feature_schema(
+            x_train, x_test, categorical_columns
+        )
+        print(
+            f"Tree feature cleanup: PASS ({x_train.shape[1]} kept; "
+            f"{len(dropped_features)} removed from {raw_feature_count})",
+            flush=True,
+        )
     forbidden_inputs = set(TARGET_DERIVED_COLUMNS) | {ID_COLUMN}
     leaked = sorted(set(x_train.columns) & forbidden_inputs)
     if leaked:
@@ -225,7 +312,6 @@ def main() -> None:
         raise RuntimeError("Train/test feature schemas do not match.")
 
     target_log = np.log1p(target_hours)
-    settings = _load_settings()
     cat_weight = float(settings["catboost_weight"])
     lgb_weight = float(settings["lightgbm_weight"])
     if cat_weight < 0 or lgb_weight < 0 or not np.isclose(cat_weight + lgb_weight, 1.0, atol=1e-6):
@@ -399,6 +485,127 @@ def main() -> None:
             print(
                 f"Warning: three-expert mixture failed; using base ensemble: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
+            )
+
+    # A small nearest-neighbour member captures local similarity that the
+    # boosted trees smooth over. Its feature set and transform were fixed from
+    # grouped OOF feature importance; it is deliberately limited to 5% of the
+    # final blend and safely falls back to the tree ensemble on any error.
+    if settings["use_knn_blend"] and settings["knn_blend_weight"] > 0 and _time_guard(
+        started, "nearest-neighbour member"
+    ):
+        try:
+            missing_knn = [c for c in KNN_NUMERIC_FEATURES if c not in x_train.columns]
+            if missing_knn:
+                raise RuntimeError(f"KNN numeric features are missing: {missing_knn}")
+            knn_preprocessor = build_knn_preprocessor(
+                categorical_columns,
+                category_scale=float(settings["knn_category_scale"]),
+            )
+            knn_train = knn_preprocessor.fit_transform(x_train)
+            knn_test = knn_preprocessor.transform(x_test)
+            knn_model = build_knn_regressor(
+                min(int(settings["knn_neighbors"]), len(x_train))
+            )
+            knn_model.fit(knn_train, target_log)
+            knn_prediction = np.clip(knn_model.predict(knn_test), 0.0, cap_log)
+            knn_weight = float(settings["knn_blend_weight"])
+            blended_log = (1.0 - knn_weight) * blended_log + knn_weight * knn_prediction
+            print(
+                f"Nearest-neighbour member: PASS (blend weight {knn_weight:.2f})",
+                flush=True,
+            )
+            del knn_preprocessor, knn_train, knn_test, knn_model, knn_prediction
+            gc.collect()
+        except Exception as exc:
+            print(
+                f"Warning: nearest-neighbour member failed; using tree ensemble: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+
+    # Category-specific LightGBM members specialize on the four well-sampled
+    # project families. Each model is trained only on its own category; rows
+    # from small/unseen categories retain the global ensemble prediction.
+    # The 15% blend is applied only where a matching specialist completed.
+    if (
+        settings["use_category_experts"]
+        and settings["category_expert_blend_weight"] > 0
+        and "project_category" in x_train.columns
+        and _time_guard(started, "project-category specialists")
+    ):
+        category_values_train = x_train["project_category"].astype(str).to_numpy()
+        category_values_test = x_test["project_category"].astype(str).to_numpy()
+        category_prediction = np.full(len(test_frame), np.nan, dtype=float)
+        trained_categories: list[str] = []
+        for category_value in settings["category_expert_categories"]:
+            train_rows = np.flatnonzero(category_values_train == category_value)
+            test_rows = np.flatnonzero(category_values_test == category_value)
+            if len(test_rows) == 0 or len(train_rows) < settings["category_expert_min_train_rows"]:
+                continue
+            stage = f"category specialist {category_value}"
+            if not _time_guard(started, stage):
+                break
+            try:
+                category_train_x = x_train.iloc[train_rows]
+                category_test_x = x_test.iloc[test_rows]
+                category_target = target_log[train_rows]
+                category_groups = make_group_ids(category_train_x)
+                category_lgb_train, category_lgb_test = add_fold_safe_encodings(
+                    category_train_x,
+                    category_target,
+                    category_test_x,
+                    category_groups,
+                    alpha=float(settings.get("target_encoding_alpha", DEFAULT_TARGET_ENCODING_ALPHA)),
+                    include_pairs=True,
+                    add_target=True,
+                    add_frequency=False,
+                    inner_splits=int(settings.get("target_encoding_inner_folds", DEFAULT_TARGET_ENCODING_INNER_FOLDS)),
+                    random_state=RANDOM_SEED,
+                )
+                category_lgb_train, category_lgb_test = to_lightgbm_categories(
+                    category_lgb_train, category_lgb_test, categorical_columns
+                )
+                specialist = build_lightgbm(
+                    int(settings["category_expert_iterations"]),
+                    int(settings["category_expert_seed"]),
+                    num_leaves=int(settings.get("lightgbm_num_leaves", DEFAULT_LIGHTGBM_NUM_LEAVES)),
+                    min_child_samples=int(settings.get("lightgbm_min_child_samples", DEFAULT_LIGHTGBM_MIN_CHILD_SAMPLES)),
+                    learning_rate=float(settings.get("lightgbm_learning_rate", DEFAULT_LIGHTGBM_LEARNING_RATE)),
+                    reg_lambda=float(settings.get("lightgbm_reg_lambda", DEFAULT_LIGHTGBM_REG_LAMBDA)),
+                    reg_alpha=float(settings.get("lightgbm_reg_alpha", DEFAULT_LIGHTGBM_REG_ALPHA)),
+                    max_bin=int(settings.get("lightgbm_max_bin", DEFAULT_LIGHTGBM_MAX_BIN)),
+                )
+                specialist.fit(
+                    category_lgb_train,
+                    category_target,
+                    categorical_feature=categorical_columns,
+                )
+                category_prediction[test_rows] = np.clip(
+                    specialist.predict(category_lgb_test), 0.0, cap_log
+                )
+                trained_categories.append(category_value)
+                print(f"Category specialist {category_value}: PASS", flush=True)
+                del specialist, category_train_x, category_test_x, category_target
+                del category_groups, category_lgb_train, category_lgb_test
+                gc.collect()
+            except Exception as exc:
+                print(
+                    f"Warning: category specialist {category_value} failed; retaining global predictions: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+
+        category_mask = np.isfinite(category_prediction)
+        if category_mask.any():
+            category_weight = float(settings["category_expert_blend_weight"])
+            blended_log[category_mask] = (
+                (1.0 - category_weight) * blended_log[category_mask]
+                + category_weight * category_prediction[category_mask]
+            )
+            print(
+                f"Category-specialist blend: PASS ({category_mask.sum()} rows; "
+                f"{', '.join(trained_categories)}; weight {category_weight:.2f})",
+                flush=True,
             )
 
     predictions = np.clip(log_prediction_to_hours(blended_log), 0.0, target_cap)

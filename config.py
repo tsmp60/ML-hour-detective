@@ -46,3 +46,21 @@ DEFAULT_BUCKET_CLASSIFIER_ITERATIONS = 350
 DEFAULT_BUCKET_EXPERT_ITERATIONS = (450, 400, 350)
 DEFAULT_BUCKET_EXPERT_MIN_CHILD_SAMPLES = (35, 20, 10)
 DEFAULT_BUCKET_THRESHOLDS = (10.0, 30.0)
+
+# Small nearest-neighbour member validated as a 5% blend on grouped OOF and holdout.
+DEFAULT_USE_KNN_BLEND = True
+DEFAULT_KNN_BLEND_WEIGHT = 0.05
+DEFAULT_KNN_NEIGHBORS = 8
+DEFAULT_KNN_CATEGORY_SCALE = 0.35
+
+# Remove constant, exact-duplicate, and redundant log1p-copy tree features.
+DEFAULT_CLEAN_TREE_FEATURES = True
+
+# Small project-category specialists. The global ensemble remains the fallback;
+# only well-represented categories are adjusted by a 15% specialist blend.
+DEFAULT_USE_CATEGORY_EXPERTS = True
+DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHT = 0.15
+DEFAULT_CATEGORY_EXPERT_ITERATIONS = DEFAULT_LIGHTGBM_ITERATIONS
+DEFAULT_CATEGORY_EXPERT_SEED = RANDOM_SEED
+DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS = 100
+DEFAULT_CATEGORY_EXPERT_CATEGORIES = ("game", "app", "website", "tool")

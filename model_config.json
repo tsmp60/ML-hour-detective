@@ -41,5 +41,21 @@
   "bucket_thresholds": [
     10.0,
     30.0
+  ],
+  "use_knn_blend": true,
+  "knn_blend_weight": 0.05,
+  "knn_neighbors": 8,
+  "knn_category_scale": 0.35,
+  "clean_tree_features": true,
+  "use_category_experts": true,
+  "category_expert_blend_weight": 0.15,
+  "category_expert_iterations": 500,
+  "category_expert_seed": 42,
+  "category_expert_min_train_rows": 100,
+  "category_expert_categories": [
+    "game",
+    "app",
+    "website",
+    "tool"
   ]
 }

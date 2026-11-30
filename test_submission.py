@@ -28,6 +28,7 @@ SCRIPT_FILES = (
     "data_utils.py",
     "features.py",
     "models.py",
+    "knn_model.py",
     "target_encoding.py",
     "predict.py",
     "model_config.json",
@@ -63,12 +64,14 @@ def main() -> None:
     if not model_config.is_file():
         raise FileNotFoundError("model_config.json is missing. Restore the supplied model config.")
 
+    print("Loading training data and building validation split...", flush=True)
     frame, target = load_training_data(source_train)
     features, _ = make_features(frame)
     groups = pd.util.hash_pandas_object(features, index=False).to_numpy(dtype="uint64")
     splitter = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=2026)
     train_idx, test_idx = next(splitter.split(features, target, groups=groups))
 
+    print(f"Prepared grouped holdout: {len(train_idx):,} train / {len(test_idx):,} validation rows.", flush=True)
     training_part = frame.iloc[train_idx].copy()
     # Derive the test schema from the same shared label-column definition as
     # predict.py. This prevents the validation harness from drifting from the
@@ -88,6 +91,7 @@ def main() -> None:
         edge_test.loc[:, "author_prior_projects"] = "__UNSEEN_TEST_CATEGORY__"
     if "page_weight_kb" in edge_test.columns:
         edge_test.loc[:, "page_weight_kb"] = np.nan
+    print("Checking train/test feature schema...", flush=True)
     edge_train_x, edge_test_x, edge_categories = make_train_test_features(
         training_part, edge_test
     )
@@ -100,6 +104,7 @@ def main() -> None:
     # The raw test schema is checked above; engineered features are derived
     # from those raw columns and therefore need not appear as raw CSV columns.
     full_train_x, full_test_x, _ = make_train_test_features(training_part, test_part)
+    print("Feature schema checks passed; preparing isolated predictor run...", flush=True)
     if list(full_train_x.columns) != list(full_test_x.columns):
         raise RuntimeError("A model feature cannot be constructed from synthetic test.csv.")
     if "author_prior_projects" in edge_categories and not edge_test_x[
@@ -122,6 +127,7 @@ def main() -> None:
         env["MKL_NUM_THREADS"] = "2"
         env["NUMEXPR_NUM_THREADS"] = "2"
 
+        print("Running predict.py in an isolated directory...", flush=True)
         stdout, elapsed = _run_predict(
             [sys.executable, str(temp_dir / "predict.py")], temp_dir, env
         )
