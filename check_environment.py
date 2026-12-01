@@ -2,7 +2,15 @@
 from __future__ import annotations
 
 import importlib
+import json
 import sys
+from pathlib import Path
+
+from config import (
+    DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS,
+    DEFAULT_CATEGORY_EXPERT_CATEGORIES,
+    DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
+)
 
 REQUIRED_MODULES = {
     "numpy": "numpy",
@@ -28,7 +36,27 @@ def main() -> int:
     if failed:
         print("\nInstall missing packages with: python -m pip install -r requirements.txt")
         return 1
-    print("\nAll runtime dependencies are available.")
+
+    config_path = Path(__file__).resolve().parent / "model_config.json"
+    try:
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        expected = {
+            "category_expert_blend_weights": DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS,
+            "category_expert_categories": list(DEFAULT_CATEGORY_EXPERT_CATEGORIES),
+            "category_expert_target_encoding_alphas": DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
+        }
+        for key, value in expected.items():
+            if saved.get(key) != value:
+                raise ValueError(
+                    f"{key} in model_config.json does not match config.py; "
+                    "keep validation and submission settings identical."
+                )
+        print("[OK] category specialist settings match between config.py and model_config.json")
+    except Exception as exc:
+        print(f"[CONFIG MISMATCH] {type(exc).__name__}: {exc}")
+        return 1
+
+    print("\nAll runtime dependencies and model settings are available.")
     return 0
 
 
