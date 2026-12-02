@@ -37,4 +37,4 @@ def load_training_data(path: str | Path) -> tuple[pd.DataFrame, np.ndarray]:
         raise ValueError(
             f"Training target exceeds the official {MAX_TARGET_HOURS}-hour cap."
         )
-    return frame, target 
+    return frame, target

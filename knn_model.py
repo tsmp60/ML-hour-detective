@@ -1,4 +1,4 @@
-"""Small, guarded nearest-neighbour member for Hour Detective."""
+"""Small, guarded nearest-neighbor member for Hour Detective."""
 from __future__ import annotations
 
 from typing import Iterable

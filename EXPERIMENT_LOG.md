@@ -1,5 +1,10 @@
 # Experiment log — category specialist refinement
 
+> **Leaderboard snapshot update (1 December 2026):** the user's latest screenshot
+> shows a leading live score of **0.7208** and their score of **0.7398**. The
+> older **0.7267** target below belongs to the earlier experiment snapshot and
+> is retained as historical context.
+
 ## Current live score
 
 User screenshot from Nov 30, Ship #4: **0.7398 live RMSLE**. Target: 0.7267.

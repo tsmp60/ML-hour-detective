@@ -1,5 +1,10 @@
 # ML — Hour Detective validation report
 
+> **Leaderboard snapshot update (1 December 2026):** the user's latest screenshot
+> shows a leading live score of **0.7208** and their score of **0.7398**. Any
+> **0.7267** target references in the historical validation notes below refer
+> to an earlier leaderboard snapshot.
+
 ## Latest retained category-specialist improvement
 
 The global model is unchanged. The category layer now uses category-specific

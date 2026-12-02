@@ -40,6 +40,15 @@ The category-specific alphas are configurable in `model_config.json` under
 `category_expert_target_encoding_alphas`. Blend weights are configured in
 `category_expert_blend_weights`. Global model settings are also in that JSON.
 
+## Submission integrity checks
+
+`python test_submission.py` checks both the output contract and whether every
+configured ensemble component actually ran. This matters because the predictor
+has graceful fallbacks: a broken optional model can otherwise still leave a
+valid-looking `predictions.csv`. The check now verifies CatBoost, every
+configured LightGBM seed, target encoding, the hour-range mixture, KNN, and
+eligible category specialists.
+
 ## Validation status
 
 The current candidate improved two disjoint group-aware holdouts and a paired

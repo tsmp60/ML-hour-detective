@@ -1,9 +1,9 @@
-# Why the live RMSLE is still above the 0.7267 target
+# Why the live RMSLE is still above the 0.7208 target
 
 ## Current public measurement
 
 The latest user-supplied screenshot (Ship #4, November 30) shows **0.7398 live
-RMSLE**. The target is 0.7267, so the remaining gap is 0.0131. The earlier
+RMSLE**. The target is 0.7208, so the remaining gap is 0.0190. The earlier
 0.7464 score has been superseded by 0.7398.
 
 ## What the data shows
