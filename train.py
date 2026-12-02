@@ -50,6 +50,13 @@ from config import (
     DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
     DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
     DEFAULT_CATEGORY_EXPERT_CATEGORIES,
+    DEFAULT_USE_HOST_EXPERTS,
+    DEFAULT_HOST_EXPERT_BLEND_WEIGHT,
+    DEFAULT_HOST_EXPERT_ITERATIONS,
+    DEFAULT_HOST_EXPERT_SEED,
+    DEFAULT_HOST_EXPERT_TARGET_ENCODING_ALPHA,
+    DEFAULT_HOST_EXPERT_MIN_TRAIN_ROWS,
+    DEFAULT_HOST_EXPERT_CATEGORIES,
     ID_COLUMN,
     MAX_TARGET_HOURS,
     RANDOM_SEED,
@@ -120,6 +127,7 @@ def _write_validation_report(results: dict, path: Path) -> None:
         f"tree blend {fold['tree_ensemble_rmsle']:.5f}; "
         f"KNN member {fold['knn_rmsle']:.5f}; "
         f"category specialist {fold['category_coverage']} rows; "
+        f"host specialist {fold['host_coverage']} rows; "
         f"final blend {fold['ensemble_rmsle']:.5f}"
         for fold in results["folds"]
     )
@@ -137,6 +145,9 @@ def _write_validation_report(results: dict, path: Path) -> None:
 - **Category-specialist OOF RMSLE on covered rows:** {results['category_expert_rmsle']:.5f}
 - **Category-specialist coverage:** {results['category_expert_coverage']:,} / {results['rows']:,} rows
 - **Category-specialist blend weight:** {results['category_expert_blend_weight']:.3f}
+- **Hosting-specialist OOF RMSLE on covered rows:** {results['host_expert_rmsle']:.5f}
+- **Hosting-specialist coverage:** {results['host_expert_coverage']:,} / {results['rows']:,} rows
+- **Hosting-specialist blend weight:** {results['host_expert_blend_weight']:.3f}
 - **LightGBM OOF RMSLE:** {results['lightgbm_rmsle']:.5f}
 - **CatBoost OOF RMSLE:** {results['catboost_rmsle']:.5f}
 - **Median baseline RMSLE:** {results['baseline_rmsle']:.5f}
@@ -158,7 +169,10 @@ are paired because all models use the same splits within each repetition.
 - The base model uses the fixed 0.25 CatBoost / 0.75 LightGBM blend. The final
   prediction blends that base model with a three-expert LightGBM mixture,
   then adds a small 5% nearest-neighbour member and applies category-specific
-  specialist weights to game, app and tool rows.
+  specialist weights to game, app and tool rows, then adds a 15% hosting-type
+  specialist blend for custom, GitHub Pages, GitHub repository, itch, Vercel,
+  and Hack Club hosting families. Rare/unseen hosting types retain the global
+  prediction.
 - A small KNN member uses 15 preselected numeric features plus downweighted
   one-hot project categories, with robust scaling and distance weighting.
 - The classifier routes projects into `<10`, `10–<30`, and `>=30` hour ranges;
@@ -167,6 +181,11 @@ are paired because all models use the same splits within each repetition.
 - Three additional LightGBM specialists are trained only on `game`, `app`, and
   `tool` training rows. Their category-specific blend weights are 20%, 10%,
   and 10%; `website` and smaller/unseen categories use the global prediction.
+- Six additional LightGBM specialists are trained only on well-represented
+  hosting families (`custom`, `github-pages`, `github-repo`, `itch`, `vercel`,
+  and `hack-club`). Each contributes 15% on its own family; rare/unseen hosts
+  retain the previous blend. This layer was tested on three grouped split
+  setups before deployment.
 - Specialist target-encoding smoothing is category-specific: `game` 1000,
   `app` 300, and `tool` 1000. The global LightGBM target-encoding alpha remains
   300. These values are recorded in `model_config.json`.
@@ -257,6 +276,8 @@ def main() -> None:
         knn_sum = np.zeros(len(train_frame), dtype=float)
         category_sum = np.zeros(len(train_frame), dtype=float)
         category_count = np.zeros(len(train_frame), dtype=np.int16)
+        host_sum = np.zeros(len(train_frame), dtype=float)
+        host_count = np.zeros(len(train_frame), dtype=np.int16)
         pred_count = np.zeros(len(train_frame), dtype=np.int16)
         cat_importances: list[np.ndarray] = []
         lgb_importances: list[np.ndarray] = []
@@ -272,6 +293,7 @@ def main() -> None:
                 bucket_pred = data["bucket_pred"].astype(float)
                 knn_pred = data["knn_pred"].astype(float)
                 category_pred = data["category_pred"].astype(float)
+                host_pred = data["host_pred"].astype(float)
                 cat_importances.append(data["cat_importance"].astype(float))
                 lgb_importances.append(data["lgb_importance"].astype(float))
                 bucket_importances.append(data["bucket_importance"].astype(float))
@@ -288,6 +310,9 @@ def main() -> None:
             category_mask = np.isfinite(category_pred)
             category_sum[valid_idx[category_mask]] += category_pred[category_mask]
             category_count[valid_idx[category_mask]] += 1
+            host_mask = np.isfinite(host_pred)
+            host_sum[valid_idx[host_mask]] += host_pred[host_mask]
+            host_count[valid_idx[host_mask]] += 1
             base_ensemble_pred = (
                 DEFAULT_CATBOOST_WEIGHT * cat_pred
                 + DEFAULT_LIGHTGBM_WEIGHT * lgb_pred
@@ -317,6 +342,13 @@ def main() -> None:
                 (1.0 - row_category_weights[category_mask]) * ensemble_pred[category_mask]
                 + row_category_weights[category_mask] * category_pred[category_mask]
             )
+            host_blended_pred = category_blended_pred.copy()
+            host_mask = np.isfinite(host_pred) & DEFAULT_USE_HOST_EXPERTS
+            host_weight = DEFAULT_HOST_EXPERT_BLEND_WEIGHT if DEFAULT_USE_HOST_EXPERTS else 0.0
+            host_blended_pred[host_mask] = (
+                (1.0 - host_weight) * host_blended_pred[host_mask]
+                + host_weight * host_pred[host_mask]
+            )
             folds.append(
                 {
                     "repeat": repeat_index + 1,
@@ -329,8 +361,10 @@ def main() -> None:
                     "tree_ensemble_rmsle": _rmsle_from_log(np, y_valid, tree_ensemble_pred),
                     "knn_rmsle": _rmsle_from_log(np, y_valid, knn_pred),
                     "category_coverage": int(category_mask.sum()),
+                    "host_coverage": int(host_mask.sum()),
                     "ensemble_without_category_rmsle": _rmsle_from_log(np, y_valid, ensemble_pred),
-                    "ensemble_rmsle": _rmsle_from_log(np, y_valid, category_blended_pred),
+                    "ensemble_without_host_rmsle": _rmsle_from_log(np, y_valid, category_blended_pred),
+                    "ensemble_rmsle": _rmsle_from_log(np, y_valid, host_blended_pred),
                 }
             )
 
@@ -371,6 +405,21 @@ def main() -> None:
         (1.0 - all_category_weights[category_mask]) * global_blended_oof[category_mask]
         + all_category_weights[category_mask] * category_oof[category_mask]
     )
+    host_mask = host_count > 0
+    host_oof = np.full(len(train_frame), np.nan, dtype=float)
+    host_oof[host_mask] = host_sum[host_mask] / host_count[host_mask]
+    if DEFAULT_USE_HOST_EXPERTS:
+        if np.any(host_count[host_mask] != args.repeats):
+            raise RuntimeError("Hosting-specialist predictions are missing from one or more CV repeats.")
+        host_weight = float(DEFAULT_HOST_EXPERT_BLEND_WEIGHT)
+    else:
+        host_weight = 0.0
+    host_blended_oof = blended_oof.copy()
+    host_blended_oof[host_mask] = (
+        (1.0 - host_weight) * blended_oof[host_mask]
+        + host_weight * host_oof[host_mask]
+    )
+    blended_oof = host_blended_oof
     category_weight = (
         float(np.mean(all_category_weights[category_mask])) if category_mask.any() else 0.0
     )
@@ -401,6 +450,13 @@ def main() -> None:
         "category_expert_coverage": int(category_mask.sum()),
         "category_expert_blend_weight": float(category_weight),
         "category_expert_blend_weights": dict(DEFAULT_CATEGORY_EXPERT_BLEND_WEIGHTS),
+        "host_expert_rmsle": (
+            _rmsle_from_log(np, target_log[host_mask], host_oof[host_mask])
+            if host_mask.any() else float("nan")
+        ),
+        "host_expert_coverage": int(host_mask.sum()),
+        "host_expert_blend_weight": float(host_weight),
+        "host_expert_categories": list(DEFAULT_HOST_EXPERT_CATEGORIES),
         "category_expert_target_encoding_alphas": dict(DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS),
         "ensemble_rmsle": _rmsle_from_log(np, target_log, blended_oof),
         "fold_mean": float(np.mean(fold_scores)),
@@ -459,6 +515,13 @@ def main() -> None:
         "category_expert_target_encoding_alphas": dict(DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS),
         "category_expert_min_train_rows": int(DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS),
         "category_expert_categories": list(DEFAULT_CATEGORY_EXPERT_CATEGORIES),
+        "use_host_experts": bool(DEFAULT_USE_HOST_EXPERTS),
+        "host_expert_blend_weight": float(host_weight),
+        "host_expert_iterations": int(DEFAULT_HOST_EXPERT_ITERATIONS),
+        "host_expert_seed": int(DEFAULT_HOST_EXPERT_SEED),
+        "host_expert_target_encoding_alpha": float(DEFAULT_HOST_EXPERT_TARGET_ENCODING_ALPHA),
+        "host_expert_min_train_rows": int(DEFAULT_HOST_EXPERT_MIN_TRAIN_ROWS),
+        "host_expert_categories": list(DEFAULT_HOST_EXPERT_CATEGORIES),
     }
     (ROOT / "model_config.json").write_text(json.dumps(model_config, indent=2) + "\n", encoding="utf-8")
     (ROOT / "validation_results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
@@ -510,6 +573,7 @@ def main() -> None:
             "tree_ensemble_predicted_hours": _log_prediction_to_hours(np, tree_blended_oof),
             "global_blended_oof_predicted_hours": _log_prediction_to_hours(np, global_blended_oof),
             "category_specialist_predicted_hours": _log_prediction_to_hours(np, category_oof),
+            "host_specialist_predicted_hours": _log_prediction_to_hours(np, host_oof),
             "blended_oof_predicted_hours": _log_prediction_to_hours(np, blended_oof),
         }
     ).to_csv(ROOT / "oof_predictions.csv", index=False)
@@ -527,6 +591,8 @@ def main() -> None:
     print(f"  Base ensemble OOF RMSLE         {results['base_ensemble_rmsle']:.5f}")
     print(f"  Tree ensemble OOF RMSLE         {results['tree_ensemble_rmsle']:.5f}")
     print(f"  KNN member OOF RMSLE            {results['knn_rmsle']:.5f}")
+    print(f"  Hosting expert OOF RMSLE        {results['host_expert_rmsle']:.5f}")
+    print(f"  Hosting expert coverage         {results['host_expert_coverage']:,} rows")
     print(f"  Final blended OOF RMSLE         {results['ensemble_rmsle']:.5f}")
     print(f"  Fold mean ± sample SD           {results['fold_mean']:.5f} ± {results['fold_sd']:.5f}")
     print(f"  Projects                        {results['rows']:,}")

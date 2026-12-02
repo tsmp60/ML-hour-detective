@@ -51,6 +51,13 @@ from config import (
     DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
     DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
     DEFAULT_CATEGORY_EXPERT_CATEGORIES,
+    DEFAULT_USE_HOST_EXPERTS,
+    DEFAULT_HOST_EXPERT_BLEND_WEIGHT,
+    DEFAULT_HOST_EXPERT_ITERATIONS,
+    DEFAULT_HOST_EXPERT_SEED,
+    DEFAULT_HOST_EXPERT_TARGET_ENCODING_ALPHA,
+    DEFAULT_HOST_EXPERT_MIN_TRAIN_ROWS,
+    DEFAULT_HOST_EXPERT_CATEGORIES,
     ID_COLUMN,
     MAX_PREDICTION_SECONDS,
     MAX_TARGET_HOURS,
@@ -110,6 +117,13 @@ def _load_settings() -> dict:
         "category_expert_target_encoding_alphas": dict(DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS),
         "category_expert_min_train_rows": DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
         "category_expert_categories": list(DEFAULT_CATEGORY_EXPERT_CATEGORIES),
+        "use_host_experts": DEFAULT_USE_HOST_EXPERTS,
+        "host_expert_blend_weight": DEFAULT_HOST_EXPERT_BLEND_WEIGHT,
+        "host_expert_iterations": DEFAULT_HOST_EXPERT_ITERATIONS,
+        "host_expert_seed": DEFAULT_HOST_EXPERT_SEED,
+        "host_expert_target_encoding_alpha": DEFAULT_HOST_EXPERT_TARGET_ENCODING_ALPHA,
+        "host_expert_min_train_rows": DEFAULT_HOST_EXPERT_MIN_TRAIN_ROWS,
+        "host_expert_categories": list(DEFAULT_HOST_EXPERT_CATEGORIES),
     }
     if not path.is_file():
         return defaults
@@ -271,6 +285,40 @@ def _load_settings() -> dict:
         not isinstance(value, str) or not value.strip() for value in category_values
     ):
         raise ValueError("model_config.json category_expert_categories must be a non-empty list of strings.")
+
+    use_host_experts = defaults.get("use_host_experts")
+    if not isinstance(use_host_experts, bool):
+        raise ValueError("model_config.json use_host_experts must be true or false.")
+    host_weight = defaults.get("host_expert_blend_weight")
+    if (
+        isinstance(host_weight, bool)
+        or not isinstance(host_weight, (int, float))
+        or not np.isfinite(host_weight)
+        or not 0.0 <= float(host_weight) <= 1.0
+    ):
+        raise ValueError("model_config.json host_expert_blend_weight must be between 0 and 1.")
+    defaults["host_expert_blend_weight"] = float(host_weight)
+    for key in ("host_expert_iterations", "host_expert_min_train_rows"):
+        value = defaults.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"model_config.json {key!r} must be a positive integer.")
+    host_seed = defaults.get("host_expert_seed")
+    if isinstance(host_seed, bool) or not isinstance(host_seed, int):
+        raise ValueError("model_config.json host_expert_seed must be an integer.")
+    host_alpha = defaults.get("host_expert_target_encoding_alpha")
+    if (
+        isinstance(host_alpha, bool)
+        or not isinstance(host_alpha, (int, float))
+        or not np.isfinite(host_alpha)
+        or host_alpha <= 0
+    ):
+        raise ValueError("model_config.json host_expert_target_encoding_alpha must be positive and finite.")
+    defaults["host_expert_target_encoding_alpha"] = float(host_alpha)
+    host_values = defaults.get("host_expert_categories")
+    if not isinstance(host_values, list) or not host_values or any(
+        not isinstance(value, str) or not value.strip() for value in host_values
+    ):
+        raise ValueError("model_config.json host_expert_categories must be a non-empty list of strings.")
 
     cap = defaults.get("target_cap_hours")
     if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not np.isfinite(cap) or cap <= 0:
@@ -653,6 +701,95 @@ def main() -> None:
             print(
                 f"Category-specialist blend: PASS ({blend_mask.sum()} rows; "
                 f"{', '.join(trained_categories)}; weights {used_weights})",
+                flush=True,
+            )
+
+    # Hosting-type specialists improve the global ensemble across three
+    # independent grouped validation setups. Each model trains only on a
+    # sufficiently large hosting family; rare/unseen hosts keep the global
+    # prediction. They are blended after category experts, matching CV.
+    if (
+        settings["use_host_experts"]
+        and settings["host_expert_blend_weight"] > 0.0
+        and "hosting_type" in x_train.columns
+        and "hosting_type" in x_test.columns
+        and _time_guard(started, "hosting-type specialists")
+    ):
+        host_values_train = x_train["hosting_type"].astype(str).to_numpy()
+        host_values_test = x_test["hosting_type"].astype(str).to_numpy()
+        host_prediction = np.full(len(test_frame), np.nan, dtype=float)
+        trained_hosts: list[str] = []
+        for host_value in settings["host_expert_categories"]:
+            train_rows = np.flatnonzero(host_values_train == host_value)
+            test_rows = np.flatnonzero(host_values_test == host_value)
+            if (
+                len(test_rows) == 0
+                or len(train_rows) < settings["host_expert_min_train_rows"]
+            ):
+                continue
+            stage = f"hosting specialist {host_value}"
+            if not _time_guard(started, stage):
+                break
+            try:
+                host_train_x = x_train.iloc[train_rows]
+                host_test_x = x_test.iloc[test_rows]
+                host_target = target_log[train_rows]
+                host_groups = make_group_ids(host_train_x)
+                host_lgb_train, host_lgb_test = add_fold_safe_encodings(
+                    host_train_x,
+                    host_target,
+                    host_test_x,
+                    host_groups,
+                    alpha=float(settings["host_expert_target_encoding_alpha"]),
+                    include_pairs=True,
+                    add_target=True,
+                    add_frequency=False,
+                    inner_splits=int(settings.get("target_encoding_inner_folds", DEFAULT_TARGET_ENCODING_INNER_FOLDS)),
+                    random_state=RANDOM_SEED,
+                )
+                host_lgb_train, host_lgb_test = to_lightgbm_categories(
+                    host_lgb_train, host_lgb_test, categorical_columns
+                )
+                specialist = build_lightgbm(
+                    int(settings["host_expert_iterations"]),
+                    int(settings["host_expert_seed"]),
+                    num_leaves=15,
+                    min_child_samples=25,
+                    learning_rate=0.025,
+                    reg_lambda=5.0,
+                    reg_alpha=0.2,
+                    max_bin=127,
+                )
+                specialist.fit(
+                    host_lgb_train,
+                    host_target,
+                    categorical_feature=categorical_columns,
+                )
+                host_prediction[test_rows] = np.clip(
+                    specialist.predict(host_lgb_test), 0.0, cap_log
+                )
+                trained_hosts.append(host_value)
+                print(f"Hosting specialist {host_value}: PASS", flush=True)
+                del specialist, host_train_x, host_test_x, host_target
+                del host_groups, host_lgb_train, host_lgb_test
+                gc.collect()
+            except Exception as exc:
+                print(
+                    f"Warning: hosting specialist {host_value} failed; retaining global predictions: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+
+        host_mask = np.isfinite(host_prediction)
+        if host_mask.any():
+            host_weight = float(settings["host_expert_blend_weight"])
+            blended_log[host_mask] = (
+                (1.0 - host_weight) * blended_log[host_mask]
+                + host_weight * host_prediction[host_mask]
+            )
+            print(
+                f"Host-specialist blend: PASS ({host_mask.sum()} rows; "
+                f"{', '.join(trained_hosts)}; weight {host_weight:.2f})",
                 flush=True,
             )
 

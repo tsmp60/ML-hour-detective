@@ -192,6 +192,33 @@ def main() -> None:
                         f"Expected at least one of {eligible}. Predictor output:\n{stdout}"
                     )
 
+        # Check the hosting-specialist stage when at least one configured
+        # hosting family is represented in both the supplied training and test rows.
+        if settings.get("use_host_experts", False) and float(
+            settings.get("host_expert_blend_weight", 0.0)
+        ) > 0:
+            host_col = "hosting_type"
+            configured_hosts = settings.get("host_expert_categories", [])
+            min_host_rows = int(settings.get("host_expert_min_train_rows", 150))
+            if host_col in training_part.columns and host_col in test_part.columns:
+                train_hosts = training_part[host_col].fillna("__MISSING__").astype(str)
+                test_hosts = test_part[host_col].fillna("__MISSING__").astype(str)
+                eligible_hosts = [
+                    host for host in configured_hosts
+                    if int((train_hosts == host).sum()) >= min_host_rows
+                    and bool((test_hosts == host).any())
+                ]
+                if eligible_hosts:
+                    missing_hosts = [
+                        host for host in eligible_hosts
+                        if f"Hosting specialist {host}: PASS" not in stdout
+                    ]
+                    if missing_hosts or "Host-specialist blend: PASS" not in stdout:
+                        raise RuntimeError(
+                            "Eligible hosting specialists did not all run. "
+                            f"Missing: {missing_hosts}. Predictor output:\n{stdout}"
+                        )
+
         output_path = temp_dir / "predictions.csv"
         if not output_path.is_file():
             raise RuntimeError("predict.py finished but did not create predictions.csv.")
@@ -230,8 +257,8 @@ def main() -> None:
     print("  No label/ID feature leakage    PASS")
     print("  Stale output protection        PASS")
     print()
-    print(f"  Predictor runtime               {elapsed:,.1f} seconds")
-    print(f"  Local holdout RMSLE             {score:.4f}")
+    print(f"  Predictor runtime               {elapsed:,.2f} seconds")
+    print(f"  Local holdout RMSLE             {score:.6f}")
     print("  Holdout score is diagnostic only, not a Haggle score.")
     print("  Runtime may differ on Haggle's hardware.")
     print()

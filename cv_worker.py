@@ -40,6 +40,13 @@ from config import (
     DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS,
     DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS,
     DEFAULT_CATEGORY_EXPERT_CATEGORIES,
+    DEFAULT_USE_HOST_EXPERTS,
+    DEFAULT_HOST_EXPERT_BLEND_WEIGHT,
+    DEFAULT_HOST_EXPERT_ITERATIONS,
+    DEFAULT_HOST_EXPERT_SEED,
+    DEFAULT_HOST_EXPERT_TARGET_ENCODING_ALPHA,
+    DEFAULT_HOST_EXPERT_MIN_TRAIN_ROWS,
+    DEFAULT_HOST_EXPERT_CATEGORIES,
     RANDOM_SEED,
     MAX_TARGET_HOURS,
 )
@@ -264,6 +271,66 @@ def main() -> None:
             del category_groups, category_lgb_train, category_lgb_valid
             gc.collect()
 
+    # Hosting-type specialists: mirror predict.py and only fit sufficiently
+    # represented groups. Predictions are NaN for rare/unseen host types.
+    host_pred = np.full(len(valid_idx), np.nan, dtype=float)
+    if DEFAULT_USE_HOST_EXPERTS and DEFAULT_HOST_EXPERT_BLEND_WEIGHT > 0:
+        train_host_values = x_train["hosting_type"].astype(str).to_numpy()
+        valid_host_values = x_valid["hosting_type"].astype(str).to_numpy()
+        for host_value in DEFAULT_HOST_EXPERT_CATEGORIES:
+            host_train_rows = np.flatnonzero(train_host_values == host_value)
+            host_valid_rows = np.flatnonzero(valid_host_values == host_value)
+            if (
+                len(host_valid_rows) == 0
+                or len(host_train_rows) < DEFAULT_HOST_EXPERT_MIN_TRAIN_ROWS
+            ):
+                continue
+            host_x_train = x_train.iloc[host_train_rows]
+            host_x_valid = x_valid.iloc[host_valid_rows]
+            host_y_train = y_train[host_train_rows]
+            host_groups = make_group_ids(host_x_train)
+            host_lgb_train, host_lgb_valid = add_fold_safe_encodings(
+                host_x_train,
+                host_y_train,
+                host_x_valid,
+                host_groups,
+                alpha=DEFAULT_HOST_EXPERT_TARGET_ENCODING_ALPHA,
+                include_pairs=True,
+                add_target=True,
+                add_frequency=False,
+                inner_splits=DEFAULT_TARGET_ENCODING_INNER_FOLDS,
+                random_state=RANDOM_SEED,
+            )
+            host_lgb_train, host_lgb_valid = to_lightgbm_categories(
+                host_lgb_train, host_lgb_valid, categorical
+            )
+            host_model = build_lightgbm(
+                DEFAULT_HOST_EXPERT_ITERATIONS,
+                DEFAULT_HOST_EXPERT_SEED,
+                num_leaves=15,
+                min_child_samples=25,
+                learning_rate=0.025,
+                reg_lambda=5.0,
+                reg_alpha=0.2,
+                max_bin=127,
+            )
+            host_model.fit(
+                host_lgb_train,
+                host_y_train,
+                categorical_feature=categorical,
+            )
+            host_pred[host_valid_rows] = np.clip(
+                host_model.predict(host_lgb_valid), 0.0, cap_log
+            )
+            print(
+                f"Hosting specialist {host_value}: {len(host_train_rows)} train / "
+                f"{len(host_valid_rows)} valid",
+                flush=True,
+            )
+            del host_model, host_x_train, host_x_valid, host_y_train
+            del host_groups, host_lgb_train, host_lgb_valid
+            gc.collect()
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         args.output,
@@ -274,6 +341,7 @@ def main() -> None:
         bucket_pred=bucket_pred.astype(np.float32),
         knn_pred=knn_pred.astype(np.float32),
         category_pred=category_pred.astype(np.float32),
+        host_pred=host_pred.astype(np.float32),
         cat_importance=cat_importance,
         lgb_importance=np.mean(np.vstack(lgb_importances), axis=0),
         bucket_importance=bucket_importance,

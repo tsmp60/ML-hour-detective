@@ -76,3 +76,15 @@ DEFAULT_CATEGORY_EXPERT_TARGET_ENCODING_ALPHAS = {
 }
 DEFAULT_CATEGORY_EXPERT_MIN_TRAIN_ROWS = 100
 DEFAULT_CATEGORY_EXPERT_CATEGORIES = ("game", "app", "tool")
+
+# Hosting-type experts: independently tested as a conservative 15% blend.
+# Small hosting families retain the global ensemble to avoid noisy specialists.
+DEFAULT_USE_HOST_EXPERTS = True
+DEFAULT_HOST_EXPERT_BLEND_WEIGHT = 0.15
+DEFAULT_HOST_EXPERT_ITERATIONS = 450
+DEFAULT_HOST_EXPERT_SEED = RANDOM_SEED
+DEFAULT_HOST_EXPERT_TARGET_ENCODING_ALPHA = 500.0
+DEFAULT_HOST_EXPERT_MIN_TRAIN_ROWS = 150
+DEFAULT_HOST_EXPERT_CATEGORIES = (
+    "custom", "github-pages", "github-repo", "itch", "vercel", "hack-club"
+)

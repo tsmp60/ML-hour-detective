@@ -19,7 +19,7 @@
   "target_cap_hours": 140.7,
   "target_transform": "log1p",
   "validation_folds": 5,
-  "validation_method": "one_repeat_stratified_group_cv_exact_duplicate_feature_groups_seed_42",
+  "validation_method": "five_fold_stratified_group_cv_exact_duplicate_feature_groups_seed_42_with_host_experts",
   "validation_repeats": 1,
   "use_target_encoding": true,
   "target_encoding_alpha": 300.0,
@@ -67,5 +67,19 @@
     "game": 1000.0,
     "app": 300.0,
     "tool": 1000.0
-  }
+  },
+  "use_host_experts": true,
+  "host_expert_blend_weight": 0.15,
+  "host_expert_iterations": 450,
+  "host_expert_seed": 42,
+  "host_expert_target_encoding_alpha": 500.0,
+  "host_expert_min_train_rows": 150,
+  "host_expert_categories": [
+    "custom",
+    "github-pages",
+    "github-repo",
+    "itch",
+    "vercel",
+    "hack-club"
+  ]
 }
